@@ -8,12 +8,14 @@ rm -rf target/sniffer-e2e-output
 
 python3 tests/mock_provider.py &
 mock_pid=$!
+python3 tests/mock_provider.py 18082 &
+mock2_pid=$!
 INFERNAUT_API_KEY=e2e-secret \
   E2E_HERMES_KEY=hermes-e2e-secret \
   cargo run --quiet -- tests/e2e.toml &
 router_pid=$!
 cloud_router_pid=""
-trap 'kill "$router_pid" ${cloud_router_pid:-} "$mock_pid" 2>/dev/null || true' EXIT
+trap 'kill "$router_pid" ${cloud_router_pid:-} "$mock_pid" "$mock2_pid" 2>/dev/null || true' EXIT
 
 for _ in {1..50}; do
   if curl --silent --fail --max-time 1 http://127.0.0.1:14040/health >/dev/null; then
@@ -125,6 +127,10 @@ models=$(curl --silent --fail http://127.0.0.1:14040/v1/models \
 [[ "$(jq -r '.data[] | select(.id == "route/private/auto") | .max_input_tokens' <<<"$models")" == "32000" ]]
 [[ "$models" == *'"id":"route/private"'* ]]
 [[ "$models" == *'"id":"route/private/auto"'* ]]
+[[ "$models" == *'"id":"pool/chat"'* ]]
+[[ "$models" == *'"id":"alias/chat"'* ]]
+[[ "$(jq -r '.data[] | select(.id == "pool/chat") | .["x-infernaut"].kind' <<<"$models")" == "pool" ]]
+[[ "$(jq '.data[] | select(.id == "pool/chat") | .["x-infernaut"].members | length' <<<"$models")" == "2" ]]
 [[ "$models" != *'forbidden-cloud'* ]]
 [[ "$models" != *'nemotron-parakeet'* ]]
 [[ "$models" != *'tts-1'* ]]
@@ -281,6 +287,63 @@ hermes_compression_response=$(curl --silent --fail \
   http://127.0.0.1:14040/infernaut/v1/metrics \
   -H 'Authorization: Bearer hermes-e2e-secret')" == "403" ]]
 
+# pools: affinity pinning, round-robin spread, alias targeting, fail-closed membership
+pool_headers_one=$(mktemp)
+pool_headers_two=$(mktemp)
+curl --silent --fail --dump-header "$pool_headers_one" \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"pool/chat","messages":[{"role":"user","content":"pool affinity probe"}]}' >/dev/null
+curl --silent --fail --dump-header "$pool_headers_two" \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"pool/chat","messages":[{"role":"user","content":"pool affinity probe"}]}' >/dev/null
+tr -d '\r' < "$pool_headers_one" | grep -q '^x-infernaut-pool: pool/chat$'
+pool_provider_one=$(tr -d '\r' < "$pool_headers_one" | sed -n 's/^x-infernaut-provider: //p')
+pool_provider_two=$(tr -d '\r' < "$pool_headers_two" | sed -n 's/^x-infernaut-provider: //p')
+[[ -n "$pool_provider_one" ]]
+[[ "$pool_provider_one" == "$pool_provider_two" ]]
+
+alias_pool_headers=$(mktemp)
+curl --silent --fail --dump-header "$alias_pool_headers" \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"alias/chat","messages":[{"role":"user","content":"pool affinity probe"}]}' >/dev/null
+tr -d '\r' < "$alias_pool_headers" | grep -q '^x-infernaut-pool: pool/chat$'
+tr -d '\r' < "$alias_pool_headers" | grep -q "^x-infernaut-provider: $pool_provider_one$"
+
+spin_headers_one=$(mktemp)
+spin_headers_two=$(mktemp)
+curl --silent --fail --dump-header "$spin_headers_one" \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"pool/spin","messages":[{"role":"user","content":"spin request"}]}' >/dev/null
+curl --silent --fail --dump-header "$spin_headers_two" \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"pool/spin","messages":[{"role":"user","content":"spin request"}]}' >/dev/null
+tr -d '\r' < "$spin_headers_one" | grep -q '^x-infernaut-pool: pool/spin$'
+spin_provider_one=$(tr -d '\r' < "$spin_headers_one" | sed -n 's/^x-infernaut-provider: //p')
+spin_provider_two=$(tr -d '\r' < "$spin_headers_two" | sed -n 's/^x-infernaut-provider: //p')
+[[ "$spin_provider_one" != "$spin_provider_two" ]]
+
+[[ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"pool/ghost","messages":[{"role":"user","content":"hello"}]}')" == "503" ]]
+ghost_body=$(curl --silent \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"pool/ghost","messages":[{"role":"user","content":"hello"}]}')
+[[ "$ghost_body" == *pool_no_eligible_member* ]]
+
 [[ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
   http://127.0.0.1:14040/infernaut/v1/events)" == "401" ]]
 telemetry_events=$(curl --silent --max-time 1 \
@@ -290,6 +353,7 @@ telemetry_events=$(curl --silent --max-time 1 \
 [[ "$telemetry_events" == *'"stage":"classified"'* ]]
 [[ "$telemetry_events" == *'"stage":"completed"'* ]]
 [[ "$telemetry_events" == *'"requested_model":"route/private/auto"'* ]]
+[[ "$telemetry_events" == *'"pool":"pool/chat"'* ]]
 [[ "$telemetry_events" == *'"resolved_model":"mock/org/beta"'* ]]
 [[ "$telemetry_events" == *'"label":"Hermes Telegram","source":"client_key"'* ]]
 [[ "$telemetry_events" != *'Architect and implement'* ]]

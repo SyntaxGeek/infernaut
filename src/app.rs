@@ -37,8 +37,8 @@ use crate::{
     diagnostics,
     metrics::Metrics,
     plugins::{EventContext, PluginManager},
-    probes::{InferenceGuard, ProbeError, ProbeManager, ProbeRequest, ResourceCoordinator},
-    routing::RoutingEngine,
+    probes::{ProbeError, ProbeManager, ProbeRequest, ResourceCoordinator},
+    routing::{PoolBalancer, RoutingEngine},
     telemetry::{ClientIdentity, RequestTelemetry, TelemetryHub, TelemetryStage},
 };
 
@@ -57,6 +57,7 @@ pub struct AppState {
     pub probes: ProbeManager,
     pub plugins: PluginManager,
     pub routing: RoutingEngine,
+    pub pools: PoolBalancer,
     pub telemetry: TelemetryHub,
 }
 
@@ -459,6 +460,7 @@ async fn proxy_transcription_request(
         client,
         requested_model: requested_model.clone(),
         route,
+        pool: None,
         provider: None,
         resolved_model: None,
         realm: None,
@@ -833,6 +835,7 @@ async fn proxy_speech_request(
         client,
         requested_model: requested_model.clone(),
         route,
+        pool: None,
         provider: None,
         resolved_model: None,
         realm: None,
@@ -1036,7 +1039,7 @@ async fn proxy_speech_request(
         .map_err(|error| -> BoxError { Box::new(error) });
     let response_body = StreamBody::new(TrackedStream {
         inner: Box::pin(stream),
-        _guard: inference_guard,
+        _guard: Box::new(inference_guard),
     })
     .boxed_unsync();
     pre_response_guard.disarm();
@@ -1123,6 +1126,7 @@ async fn proxy_voice_catalog_request(
         client,
         requested_model: requested_model.clone(),
         route,
+        pool: None,
         provider: Some(resolved.provider.clone()),
         resolved_model: Some(resolved.qualified_id.clone()),
         realm: Some(resolved.realm.clone()),
@@ -1623,6 +1627,7 @@ async fn proxy_inference_request(
         client,
         requested_model: requested_model.clone(),
         route: route_id,
+        pool: None,
         provider: None,
         resolved_model: None,
         realm: None,
@@ -1862,12 +1867,77 @@ async fn proxy_inference_request(
         .as_ref()
         .map(|client| format!("client:{}", client.id))
         .unwrap_or_else(|| format!("peer:{:?}", peer.map(|peer| peer.ip())));
-    let routing = state.routing.scoped(
-        &client_scope,
-        incoming_headers
-            .get("x-infernaut-session-id")
-            .and_then(|value| value.to_str().ok()),
-    );
+    let session_id = incoming_headers
+        .get("x-infernaut-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let routing = state.routing.scoped(&client_scope, session_id.as_deref());
+    let pool_target = if dispatch_model.starts_with("pool/") || dispatch_model.starts_with("pool:")
+    {
+        state.config.requested_pool(&dispatch_model)
+    } else if let Some(alias) = requested_alias {
+        alias
+            .target
+            .strip_prefix("pool/")
+            .and_then(|pool_id| state.config.pool(pool_id))
+    } else {
+        None
+    };
+    let (dispatch_model, pool_id, pool_guard) = match pool_target {
+        Some(pool) => {
+            let catalog = state.catalog.read().await;
+            let affinity_key =
+                (pool.selection == crate::config::PoolSelection::Affinity).then(|| {
+                    crate::routing::pool_affinity_key(
+                        &client_scope,
+                        session_id.as_deref(),
+                        &pool.id,
+                        &payload,
+                    )
+                });
+            match state
+                .pools
+                .select(&catalog, pool, affinity_key.as_deref(), local_only)
+            {
+                Some(outcome) => {
+                    info!(
+                        pool = pool.id,
+                        selected_member = outcome.selected.id,
+                        selection_reason = outcome.reason,
+                        "pool member selected"
+                    );
+                    (
+                        outcome.selected.id.clone(),
+                        Some(pool.qualified_id()),
+                        Some(outcome.inflight_guard),
+                    )
+                }
+                None => {
+                    emit_telemetry_failure(
+                        &state,
+                        &request_telemetry,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("pool '{}' has no eligible member", pool.id),
+                    );
+                    return api_error_for_path(
+                        path,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "routing_policy_violation",
+                        "pool_no_eligible_member",
+                        "No pool member currently satisfies the request constraints.",
+                        json!({
+                            "pool": pool.id,
+                            "members": pool.members,
+                            "allowed_realms": pool.allowed_realms,
+                            "fallback_attempted": false,
+                        }),
+                    );
+                }
+            }
+        }
+        None => (dispatch_model, None, None),
+    };
+    request_telemetry.pool = pool_id.clone();
     let resolved = if let Some(route) = adaptive_route
         && state.config.routing.mode != RoutingMode::Off
     {
@@ -2149,6 +2219,7 @@ async fn proxy_inference_request(
             &resolved.qualified_id,
             &resolved.provider,
             &resolved.realm,
+            pool_id.as_deref(),
             local_only,
             0,
         );
@@ -2366,6 +2437,7 @@ async fn proxy_inference_request(
         resolved_model = resolved.qualified_id,
         provider = resolved.provider,
         realm = resolved.realm,
+        pool = ?pool_id,
         status = status.as_u16(),
         time_to_headers_ms = time_to_headers,
         "inference request proxied"
@@ -2401,11 +2473,11 @@ async fn proxy_inference_request(
             );
             let response_body = StreamBody::new(TrackedStream {
                 inner: stream,
-                _guard: inference_guard,
+                _guard: Box::new((inference_guard, pool_guard)),
             })
             .boxed_unsync();
             pre_response_guard.disarm();
-            return Response::builder()
+            return with_pool_header(Response::builder(), pool_id.as_deref())
                 .status(status)
                 .header("content-type", "text/event-stream")
                 .header("cache-control", "no-cache")
@@ -2460,6 +2532,7 @@ async fn proxy_inference_request(
                         &resolved.qualified_id,
                         &resolved.provider,
                         &resolved.realm,
+                        pool_id.as_deref(),
                         local_only,
                         time_to_headers,
                     ),
@@ -2578,7 +2651,7 @@ async fn proxy_inference_request(
                 Some(diagnostic.code),
             );
         }
-        let mut builder = Response::builder()
+        let mut builder = with_pool_header(Response::builder(), pool_id.as_deref())
             .status(status)
             .header("x-infernaut-requested-model", &requested_model)
             .header("x-infernaut-resolved-model", &resolved.qualified_id)
@@ -2636,11 +2709,11 @@ async fn proxy_inference_request(
     .map_ok(Frame::data);
     let response_body = StreamBody::new(TrackedStream {
         inner: Box::pin(stream),
-        _guard: inference_guard,
+        _guard: Box::new((inference_guard, pool_guard)),
     })
     .boxed_unsync();
     pre_response_guard.disarm();
-    let mut builder = Response::builder()
+    let mut builder = with_pool_header(Response::builder(), pool_id.as_deref())
         .status(status)
         .header("x-infernaut-requested-model", &requested_model)
         .header("x-infernaut-resolved-model", &resolved.qualified_id)
@@ -2738,7 +2811,7 @@ fn is_recipe_model_id(model: &str) -> bool {
 
 struct TrackedStream<T> {
     inner: Pin<Box<dyn Stream<Item = T> + Send>>,
-    _guard: InferenceGuard,
+    _guard: Box<dyn Send>,
 }
 
 impl<T> Stream for TrackedStream<T> {
@@ -3253,6 +3326,16 @@ fn is_hop_or_length_header(name: &hyper::header::HeaderName) -> bool {
         || name.as_str().eq_ignore_ascii_case("upgrade")
 }
 
+fn with_pool_header(
+    builder: hyper::http::response::Builder,
+    pool: Option<&str>,
+) -> hyper::http::response::Builder {
+    match pool {
+        Some(pool) => builder.header("x-infernaut-pool", pool),
+        None => builder,
+    }
+}
+
 fn resolve_error_response(path: &str, error: ResolveError) -> Response<ResponseBody> {
     match error {
         ResolveError::RouteContextExceeded {
@@ -3421,11 +3504,12 @@ fn json_response_with_routing_headers(
     resolved_model: &str,
     provider: &str,
     realm: &str,
+    pool: Option<&str>,
     local_only: bool,
     time_to_headers: u64,
 ) -> Response<ResponseBody> {
     match serde_json::to_vec(value) {
-        Ok(payload) => Response::builder()
+        Ok(payload) => with_pool_header(Response::builder(), pool)
             .status(status)
             .header("content-type", "application/json")
             .header("x-infernaut-request-id", request_id)

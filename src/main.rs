@@ -32,7 +32,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::plugins::PluginManager;
 use crate::probes::{ProbeManager, ResourceCoordinator};
-use crate::routing::RoutingEngine;
+use crate::routing::{PoolBalancer, RoutingEngine};
 use crate::{app::AppState, auth::AuthManager, catalog::Catalog, config::Config, metrics::Metrics};
 
 fn main() -> Result<()> {
@@ -253,6 +253,7 @@ async fn async_main(arguments: Vec<String>) -> Result<()> {
         probes,
         plugins,
         routing: RoutingEngine::default(),
+        pools: PoolBalancer::new(),
         telemetry: telemetry::TelemetryHub::default(),
     };
     spawn_catalog_refresh(state.clone());

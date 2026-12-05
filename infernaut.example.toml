@@ -95,6 +95,24 @@ model_order = "provider_then_model" # provider_then_model | model_then_provider
 # A recipe primary may also be pinned as target = "recipe/hermes-private/primary";
 # it remains visible only to client keys authorized for that recipe.
 
+# Pools balance load across operator-declared interchangeable members (the
+# same model warm on two devices or providers) behind one published pool/
+# name. Clients request pool/chat, or pin an alias or recipe slot to it, and
+# Infernaut keeps a conversation on its selected member. Members must be
+# physical provider/model IDs; the operator asserts equivalence, requests are
+# never retried across members mid-flight, and a pool with no eligible member
+# fails closed.
+#
+# [[pools]]
+# id = "chat"
+# title = "Interchangeable chat replicas"
+# members = ["lmstudio/qwen3-14b", "llamacpp/qwen3-14b"]
+# allowed_realms = ["local"]
+# selection = "affinity" # affinity | least_loaded | round_robin
+# session_ttl_seconds = 900
+# max_inflight = 8 # optional; unlimited by default
+# context_length = 131072 # optional contract; unproven members excluded
+
 [privacy_lock]
 # When set to "local_only", non-local providers are disabled before discovery,
 # probing, catalog publication, or inference. Requests cannot override this.

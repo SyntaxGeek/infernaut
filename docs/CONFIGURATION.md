@@ -147,6 +147,28 @@ targets remain visible and usable only to client keys authorized for that
 recipe, and only selectable model-triggered slots may be aliased. See
 [Exact model aliases](MODEL_ALIASES.md) for TOML, privacy, and failure semantics.
 
+## Pools
+
+The Pools screen manages operator-declared interchangeable model pools behind
+one `pool:<id>` name:
+
+- `a`: add a pool with an editable ID, display title, selection strategy,
+  session TTL, in-flight cap, and context contract
+- `e`: edit the selected pool
+- `m`: toggle physical members from a filterable candidate list
+- `g`: toggle the pool's allowed provider realms
+- `s`: cycle affinity, least-loaded, and round-robin selection
+- `[` / `]`: cycle the pool context contract, or inherit the weakest member
+- `t`: cycle the affinity-pin idle TTL
+- `n`: cycle the per-member in-flight cap
+- `d`: enable or disable the selected pool
+- `x`: remove it, once no alias or recipe slot still targets it
+
+A pool picks exactly one member per request and never retries a different
+member mid-request. A pinned conversation keeps its member until the TTL
+expires or the member becomes unavailable; when no member is eligible the pool
+fails closed. See [Model pools](POOLS.md) for TOML and selection semantics.
+
 ## Providers
 
 The provider wizard edits the provider ID, kind, title, base URL, realm, public

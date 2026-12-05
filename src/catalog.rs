@@ -12,8 +12,8 @@ use tracing::debug;
 use crate::{
     auth::{AuthManager, RuntimeCredential},
     config::{
-        AudioService, Config, ModelOrder, ProviderConfig, ProviderKind, RecipeConfig, RecipeKind,
-        RecipeReasoningEffort, RecipeSlotConfig,
+        AudioService, Config, ModelOrder, PoolConfig, ProviderConfig, ProviderKind, RecipeConfig,
+        RecipeKind, RecipeReasoningEffort, RecipeSlotConfig,
     },
 };
 
@@ -613,6 +613,51 @@ impl Catalog {
                 }),
         );
 
+        published.extend(
+            config
+                .pools
+                .iter()
+                .filter(|pool| !pool.disabled)
+                .map(|pool| {
+                    (
+                        "pool".to_owned(),
+                        pool.id.to_lowercase(),
+                        ModelObject {
+                            id: config.server.model_id_format.publish(&pool.qualified_id()),
+                            object: "model",
+                            created: self.refreshed_at,
+                            owned_by: "infernaut".to_owned(),
+                            model_type: "model",
+                            display_name: if pool.title.is_empty() {
+                                pool.id.clone()
+                            } else {
+                                pool.title.clone()
+                            },
+                            created_at: "1970-01-01T00:00:00Z",
+                            max_input_tokens: pool
+                                .context_length
+                                .or_else(|| self.pool_minimum_member_context(pool)),
+                            max_tokens: None,
+                            capabilities: anthropic_route_capabilities(
+                                RecipeReasoningEffort::Inherit,
+                            ),
+                            metadata: json!({
+                                "kind": "pool",
+                                "canonical_id": pool.qualified_id(),
+                                "title": if pool.title.is_empty() { &pool.id } else { &pool.title },
+                                "members": pool.members,
+                                "available_members": self.pool_available_members(pool),
+                                "selection": pool.selection,
+                                "session_ttl_seconds": pool.session_ttl_seconds,
+                                "max_inflight": pool.max_inflight,
+                                "allowed_realms": pool.allowed_realms,
+                                "context_contract_configured": pool.context_length.is_some(),
+                            }),
+                        },
+                    )
+                }),
+        );
+
         published.sort_by(|left, right| {
             let ordering = match config.server.model_order {
                 ModelOrder::ProviderThenModel => {
@@ -702,6 +747,25 @@ impl Catalog {
                 "fail_closed": true,
             }),
         }
+    }
+
+    pub(crate) fn pool_available_members(&self, pool: &PoolConfig) -> Vec<String> {
+        pool.members
+            .iter()
+            .filter(|member| self.models.iter().any(|model| model.id == **member))
+            .cloned()
+            .collect()
+    }
+
+    /// The largest capacity every currently discoverable member can prove.
+    /// A missing member or unreported context makes the pool capacity unknown.
+    fn pool_minimum_member_context(&self, pool: &PoolConfig) -> Option<u64> {
+        let mut minimum: Option<u64> = Some(u64::MAX);
+        for member in &pool.members {
+            let model = self.models.iter().find(|model| model.id == *member)?;
+            minimum = Some(minimum?.min(model.context_length()?));
+        }
+        minimum.filter(|value| *value != u64::MAX)
     }
 
     fn recipe_alias_models(&self, config: &Config, recipe: &RecipeConfig) -> Vec<ModelObject> {
@@ -861,6 +925,11 @@ impl Catalog {
             config
                 .route(route_id)
                 .and_then(|route| self.route_context_length(config, route))
+        } else if let Some(pool_id) = target.strip_prefix("pool/") {
+            config.pool(pool_id).and_then(|pool| {
+                pool.context_length
+                    .or_else(|| self.pool_minimum_member_context(pool))
+            })
         } else {
             self.models
                 .iter()
@@ -884,6 +953,10 @@ impl Catalog {
                     self.route_models(config, route).next().is_some()
                 }
             })
+        } else if let Some(pool_id) = target.strip_prefix("pool/") {
+            config
+                .pool(pool_id)
+                .is_some_and(|pool| !self.pool_available_members(pool).is_empty())
         } else {
             self.models.iter().any(|model| model.id == target)
         }
@@ -1026,6 +1099,16 @@ impl Catalog {
 
         if namespace == "alias" {
             return Err(ResolveError::UnknownAlias(remainder.to_owned()));
+        }
+        if namespace == "pool" {
+            if config
+                .pools
+                .iter()
+                .any(|pool| pool.id == remainder || pool.qualified_id() == requested)
+            {
+                return Err(ResolveError::ModelUnavailable(requested.to_owned()));
+            }
+            return Err(ResolveError::UnknownPool(remainder.to_owned()));
         }
         if namespace != "route" {
             return Err(ResolveError::ModelUnavailable(requested.to_owned()));
@@ -1274,6 +1357,7 @@ pub enum ResolveError {
     UnknownProvider(String),
     UnknownRoute(String),
     UnknownAlias(String),
+    UnknownPool(String),
     AliasUnavailable {
         alias: String,
         target: String,
@@ -1316,6 +1400,7 @@ impl std::fmt::Display for ResolveError {
                 formatter,
                 "alias '{alias}' target '{target}' is not currently eligible or available"
             ),
+            Self::UnknownPool(pool) => write!(formatter, "unknown pool '{pool}'"),
             Self::ModelUnavailable(model) => {
                 write!(formatter, "model '{model}' is not currently available")
             }
@@ -2367,6 +2452,7 @@ mod tests {
                 on_no_eligible_model: NoEligibleModel::Deny,
             }],
             aliases: vec![],
+            pools: vec![],
             plugins: vec![],
         };
         let model = |provider: &str, realm: &str, priority| DiscoveredModel {

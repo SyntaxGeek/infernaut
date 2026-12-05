@@ -317,6 +317,25 @@ With no candidate list, a route deterministically selects the first eligible
 model by provider priority, preferring an already-loaded model within the same
 priority before comparing qualified IDs. Metrics do not change routing in V1.
 
+### Pools
+
+Pools are operator-declared interchangeable members — the same model warm on
+two devices or providers — balanced behind one published `pool/` name:
+
+```toml
+[[pools]]
+id = "chat"
+members = ["lmstudio/qwen3-14b", "llamacpp/qwen3-14b"]
+selection = "affinity"
+```
+
+Requests for `pool/chat` (or an alias or recipe slot targeting it) receive one
+member at resolution time; a conversation stays pinned to its member while
+active, and new conversations prefer warm, then least-loaded members. There is
+no in-request retry across members and no implicit fallback: a pool with no
+eligible member fails closed with `pool_no_eligible_member`. See
+[Model pools](docs/POOLS.md).
+
 ### Adaptive routing
 
 Adaptive routes preserve the OpenAI request and response contract while
@@ -562,13 +581,14 @@ and the [inspection, storage, and circuit-breaker plan](docs/INSPECTION_AND_PLUG
 
 | Document | Contents |
 |---|---|
-| [Guided configuration](docs/CONFIGURATION.md) | Configurator screens, clients, recipes, aliases, ranking, simulator |
+| [Guided configuration](docs/CONFIGURATION.md) | Configurator screens, clients, recipes, aliases, pools, ranking, simulator |
 | [Model catalog and IDs](docs/MODEL_CATALOG.md) | ID formats, ordering, provider aliases, discovery metadata |
 | [Adaptive routing](docs/ADAPTIVE_ROUTING.md) | Route grammar, classification, scoring, shadow mode |
 | [Route recipes](docs/ROUTE_RECIPES.md) | Claude Code and Hermes dispatch plans |
 | [Anthropic compatibility](docs/ANTHROPIC_COMPATIBILITY.md) | Messages endpoint, Claude Code setup and limits |
 | [Live route observer](docs/LIVE_OBSERVER.md) | Mission Control keys, scopes, symbols |
 | [Exact model aliases](docs/MODEL_ALIASES.md) | Durable `alias/` pointers |
+| [Model pools](docs/POOLS.md) | `pool/` members, balancing strategies, conversation affinity |
 | [Hermes STT and TTS](docs/HERMES_AUDIO.md) | Audio lanes through the gateway |
 | [Docker](docs/DOCKER.md) | Container deployment and the configuration TUI |
 | [Plugins](docs/PLUGINS.md) | Observer plugin protocol, the sniffer, and the sentinel |

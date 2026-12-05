@@ -1756,6 +1756,193 @@ fn conversation_key(route: &str, payload: &Value) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+#[derive(Clone, Debug)]
+struct PoolPin {
+    member: String,
+    seen_at: Instant,
+}
+
+/// Outcome of one pool member selection. The in-flight guard must be held
+/// for the full duration of the proxied response so saturation accounting
+/// matches the live request.
+pub struct PoolSelectionOutcome {
+    pub selected: DiscoveredModel,
+    pub reason: &'static str,
+    pub inflight_guard: PoolInflightGuard,
+}
+
+pub struct PoolInflightGuard {
+    inflight: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    model: String,
+}
+
+impl Drop for PoolInflightGuard {
+    fn drop(&mut self) {
+        let mut counts = self.inflight.lock().expect("pool in-flight lock poisoned");
+        if let Some(count) = counts.get_mut(&self.model) {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
+/// Balances and pins selections across the members of a single pool. Pools
+/// own this runtime state so routes stay stateless policy selectors.
+#[derive(Clone, Default)]
+pub struct PoolBalancer {
+    pins: Arc<std::sync::Mutex<HashMap<String, PoolPin>>>,
+    inflight: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    cursors: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+const POOL_PIN_SWEEP_THRESHOLD: usize = 10_000;
+
+impl PoolBalancer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Selects one eligible pool member. A dead or unloaded member simply
+    /// leaves the eligible set on the next catalog refresh; selection never
+    /// retries or proxies twice.
+    pub fn select(
+        &self,
+        catalog: &Catalog,
+        pool: &crate::config::PoolConfig,
+        affinity_key: Option<&str>,
+        local_only: bool,
+    ) -> Option<PoolSelectionOutcome> {
+        let counts = self.inflight.lock().expect("pool in-flight lock poisoned");
+        let mut eligible: Vec<(usize, &DiscoveredModel, usize)> = pool
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(position, member)| {
+                let model = catalog.models.iter().find(|model| model.id == *member)?;
+                if !pool.allowed_realms.is_empty() && !pool.allowed_realms.contains(&model.realm) {
+                    return None;
+                }
+                if local_only && model.realm != "local" {
+                    return None;
+                }
+                if let Some(required) = pool.context_length
+                    && !(model
+                        .context_length()
+                        .is_some_and(|reported| reported >= required))
+                {
+                    return None;
+                }
+                let inflight = counts.get(&model.id).copied().unwrap_or(0);
+                Some((position, model, inflight))
+            })
+            .collect();
+        let mut unsaturated: Vec<(usize, &DiscoveredModel, usize)> = eligible
+            .iter()
+            .copied()
+            .filter(|(_, _, inflight)| pool.max_inflight.is_none_or(|max| *inflight < max))
+            .collect();
+        drop(counts);
+        if eligible.is_empty() {
+            return None;
+        }
+        let live = if unsaturated.is_empty() {
+            &mut eligible
+        } else {
+            &mut unsaturated
+        };
+
+        if pool.selection == crate::config::PoolSelection::Affinity
+            && let Some(key) = affinity_key
+        {
+            let mut pins = self.pins.lock().expect("pool pin lock poisoned");
+            if let Some(pin) = pins.get(key)
+                && pin.seen_at.elapsed() <= Duration::from_secs(pool.session_ttl_seconds)
+                && let Some((_, model, _)) =
+                    live.iter().find(|(_, model, _)| model.id == pin.member)
+            {
+                let selected = (*model).clone();
+                pins.get_mut(key).expect("pin still present").seen_at = Instant::now();
+                drop(pins);
+                let inflight_guard = self.begin_inflight(&selected.id);
+                return Some(PoolSelectionOutcome {
+                    selected,
+                    reason: "affinity_pin",
+                    inflight_guard,
+                });
+            }
+        }
+
+        let mut chosen = if pool.selection == crate::config::PoolSelection::RoundRobin {
+            let position = {
+                let mut cursors = self.cursors.lock().expect("pool cursor lock poisoned");
+                let cursor = cursors.entry(pool.id.clone()).or_default();
+                let position = live[*cursor % live.len()].1.id.clone();
+                *cursor = cursor.wrapping_add(1);
+                position
+            };
+            live.iter()
+                .find(|(_, model, _)| model.id == position)
+                .map(|(_, model, _)| (*model).clone())
+        } else {
+            live.sort_by_key(|(position, model, inflight)| {
+                let warm_rank = u8::from(model.loaded == Some(false));
+                (warm_rank, *inflight, model.provider_priority, *position)
+            });
+            live.first().map(|(_, model, _)| (*model).clone())
+        };
+        let reason = match pool.selection {
+            crate::config::PoolSelection::Affinity => "least_loaded_new_conversation",
+            crate::config::PoolSelection::LeastLoaded => "least_loaded",
+            crate::config::PoolSelection::RoundRobin => "round_robin",
+        };
+        if let Some(model) = chosen.take() {
+            if pool.selection == crate::config::PoolSelection::Affinity
+                && let Some(key) = affinity_key
+            {
+                let mut pins = self.pins.lock().expect("pool pin lock poisoned");
+                if pins.len() > POOL_PIN_SWEEP_THRESHOLD {
+                    let ttl = Duration::from_secs(pool.session_ttl_seconds);
+                    pins.retain(|_, pin| pin.seen_at.elapsed() <= ttl);
+                }
+                pins.insert(
+                    key.to_owned(),
+                    PoolPin {
+                        member: model.id.clone(),
+                        seen_at: Instant::now(),
+                    },
+                );
+            }
+            let inflight_guard = self.begin_inflight(&model.id);
+            return Some(PoolSelectionOutcome {
+                selected: model,
+                reason,
+                inflight_guard,
+            });
+        }
+        None
+    }
+
+    fn begin_inflight(&self, model: &str) -> PoolInflightGuard {
+        let mut counts = self.inflight.lock().expect("pool in-flight lock poisoned");
+        *counts.entry(model.to_owned()).or_default() += 1;
+        PoolInflightGuard {
+            inflight: self.inflight.clone(),
+            model: model.to_owned(),
+        }
+    }
+}
+
+pub(crate) fn pool_affinity_key(
+    client_scope: &str,
+    session: Option<&str>,
+    pool_id: &str,
+    payload: &Value,
+) -> String {
+    format!(
+        "{client_scope}\u{1}{}\u{1}{}",
+        session.unwrap_or(""),
+        conversation_key(pool_id, payload)
+    )
+}
 use crate::config::wildcard_matches;
 
 #[cfg(test)]
@@ -1796,6 +1983,179 @@ mod tests {
         }
     }
 
+    fn pool_config(id: &str, members: &[&str]) -> crate::config::PoolConfig {
+        crate::config::PoolConfig {
+            id: id.to_owned(),
+            title: String::new(),
+            members: members.iter().map(|member| (*member).to_owned()).collect(),
+            allowed_realms: vec![],
+            selection: crate::config::PoolSelection::default(),
+            session_ttl_seconds: 3600,
+            max_inflight: None,
+            context_length: None,
+            disabled: false,
+        }
+    }
+
+    fn pool_catalog(models: Vec<DiscoveredModel>) -> Catalog {
+        Catalog {
+            models,
+            providers: vec![],
+            refreshed_at: 0,
+        }
+    }
+
+    fn two_member_catalog() -> Catalog {
+        pool_catalog(vec![
+            discovered_model("lab/a", true),
+            discovered_model("lab/b", true),
+        ])
+    }
+
+    #[test]
+    fn affinity_keeps_a_conversation_on_one_member() {
+        let balancer = PoolBalancer::new();
+        let catalog = two_member_catalog();
+        let pool = pool_config("chat", &["lab/a", "lab/b"]);
+        let first = balancer
+            .select(&catalog, &pool, Some("conv-1"), false)
+            .expect("eligible members");
+        assert_eq!(first.reason, "least_loaded_new_conversation");
+        let pinned = first.selected.id.clone();
+        let second = balancer
+            .select(&catalog, &pool, Some("conv-1"), false)
+            .expect("eligible members");
+        assert_eq!(second.selected.id, pinned);
+        assert_eq!(second.reason, "affinity_pin");
+    }
+
+    #[test]
+    fn affinity_releases_a_dead_member() {
+        let balancer = PoolBalancer::new();
+        let catalog = two_member_catalog();
+        let pool = pool_config("chat", &["lab/a", "lab/b"]);
+        balancer
+            .select(&catalog, &pool, Some("conv-1"), false)
+            .expect("eligible members");
+        let catalog = pool_catalog(vec![discovered_model("lab/b", true)]);
+        let next = balancer
+            .select(&catalog, &pool, Some("conv-1"), false)
+            .expect("remaining member");
+        assert_eq!(next.selected.id, "lab/b");
+    }
+
+    #[test]
+    fn affinity_pins_expire_after_idle_ttl() {
+        let balancer = PoolBalancer::new();
+        let catalog = two_member_catalog();
+        let mut pool = pool_config("chat", &["lab/a", "lab/b"]);
+        pool.session_ttl_seconds = 0;
+        balancer
+            .select(&catalog, &pool, Some("conv-1"), false)
+            .expect("eligible members");
+        let next = balancer
+            .select(&catalog, &pool, Some("conv-1"), false)
+            .expect("eligible members");
+        assert_ne!(next.reason, "affinity_pin");
+    }
+
+    #[test]
+    fn least_loaded_spreads_new_conversations_across_warm_members() {
+        let balancer = PoolBalancer::new();
+        let catalog = two_member_catalog();
+        let mut pool = pool_config("chat", &["lab/a", "lab/b"]);
+        pool.selection = crate::config::PoolSelection::LeastLoaded;
+        let first = balancer
+            .select(&catalog, &pool, None, false)
+            .expect("eligible members");
+        let second = balancer
+            .select(&catalog, &pool, None, false)
+            .expect("eligible members");
+        assert_ne!(first.selected.id, second.selected.id);
+    }
+
+    #[test]
+    fn saturated_member_is_deferred_unless_nothing_else_is_live() {
+        let balancer = PoolBalancer::new();
+        let catalog = two_member_catalog();
+        let mut pool = pool_config("chat", &["lab/a", "lab/b"]);
+        pool.selection = crate::config::PoolSelection::LeastLoaded;
+        pool.max_inflight = Some(1);
+        let first = balancer
+            .select(&catalog, &pool, None, false)
+            .expect("eligible members");
+        let second = balancer
+            .select(&catalog, &pool, None, false)
+            .expect("eligible members");
+        assert_ne!(first.selected.id, second.selected.id);
+        let third = balancer
+            .select(&catalog, &pool, None, false)
+            .expect("saturated members still serve rather than deny");
+        assert!(!third.selected.id.is_empty());
+    }
+
+    #[test]
+    fn round_robin_rotates_over_live_members() {
+        let balancer = PoolBalancer::new();
+        let catalog = two_member_catalog();
+        let mut pool = pool_config("chat", &["lab/a", "lab/b"]);
+        pool.selection = crate::config::PoolSelection::RoundRobin;
+        let first = balancer
+            .select(&catalog, &pool, None, false)
+            .expect("eligible members");
+        let second = balancer
+            .select(&catalog, &pool, None, false)
+            .expect("eligible members");
+        let third = balancer
+            .select(&catalog, &pool, None, false)
+            .expect("eligible members");
+        assert_ne!(first.selected.id, second.selected.id);
+        assert_eq!(third.selected.id, first.selected.id);
+    }
+
+    fn balancer_select(
+        balancer: &PoolBalancer,
+        catalog: &Catalog,
+        pool: &crate::config::PoolConfig,
+    ) -> PoolSelectionOutcome {
+        balancer
+            .select(catalog, pool, None, false)
+            .expect("eligible members")
+    }
+
+    #[test]
+    fn realm_constraints_filter_members() {
+        let mut cloud = discovered_model("lab/b", true);
+        cloud.realm = "cloud".to_owned();
+        let catalog = pool_catalog(vec![discovered_model("lab/a", true), cloud.clone()]);
+        let mut pool = pool_config("chat", &["lab/a", "lab/b"]);
+        pool.allowed_realms = vec!["local".to_owned()];
+        for _ in 0..4 {
+            let outcome = balancer_select(&PoolBalancer::new(), &catalog, &pool);
+            assert_eq!(outcome.selected.id, "lab/a");
+        }
+        let pool = pool_config("chat", &["lab/a", "lab/b"]);
+        let balancer = PoolBalancer::new();
+        let outcome = balancer
+            .select(&catalog, &pool, None, true)
+            .expect("local member");
+        assert_eq!(outcome.selected.id, "lab/a");
+        let cloud_only = pool_catalog(vec![cloud]);
+        assert!(balancer.select(&cloud_only, &pool, None, true).is_none());
+    }
+
+    #[test]
+    fn context_contract_excludes_members_that_cannot_prove_capacity() {
+        let mut warm = discovered_model("lab/a", true);
+        warm.provider_metadata = serde_json::json!({ "context_length": 131_072 });
+        let catalog = pool_catalog(vec![warm, discovered_model("lab/b", true)]);
+        let mut pool = pool_config("chat", &["lab/a", "lab/b"]);
+        pool.context_length = Some(32_768);
+        for _ in 0..3 {
+            let outcome = balancer_select(&PoolBalancer::new(), &catalog, &pool);
+            assert_eq!(outcome.selected.id, "lab/a");
+        }
+    }
     fn claude_code_compaction_payload() -> Value {
         serde_json::json!({
             "system": "You are Claude Code, Anthropic's official CLI.",

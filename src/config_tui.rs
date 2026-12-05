@@ -23,13 +23,14 @@ use serde_json::json;
 use crate::{
     catalog::{Catalog, ResolvedModel},
     config::{
-        AudioService, ClientConfig, Config, ModelAliasConfig, PrivacyMode, ProviderConfig,
-        ProviderKind, RecipeConfig, RecipeKind, StaticModelConfig,
+        AudioService, ClientConfig, Config, ModelAliasConfig, PoolConfig, PoolSelection,
+        PrivacyMode, ProviderConfig, ProviderKind, RecipeConfig, RecipeKind, StaticModelConfig,
     },
     config_editor::{
         Archetype, ConfigEditor, DoctorReport, ModelProfileState, applied_roles_name, doctor,
-        doctor_config, loaded_model_preference_name, privacy_mode_name, provider_kind_name,
-        reconcile_models, routing_mode_name, suggest_archetype, suggested_roles_name,
+        doctor_config, loaded_model_preference_name, next_context_tier, privacy_mode_name,
+        provider_kind_name, reconcile_models, routing_mode_name, suggest_archetype,
+        suggested_roles_name,
     },
     routing::{RoutingDecision, RoutingEngine},
 };
@@ -65,6 +66,7 @@ enum Tab {
     Clients,
     Recipes,
     Aliases,
+    Pools,
     Models,
     Ranking,
     Routes,
@@ -74,11 +76,12 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Providers,
         Self::Clients,
         Self::Recipes,
         Self::Aliases,
+        Self::Pools,
         Self::Models,
         Self::Ranking,
         Self::Routes,
@@ -93,6 +96,7 @@ impl Tab {
             Self::Clients => "Clients",
             Self::Recipes => "Recipes",
             Self::Aliases => "Aliases",
+            Self::Pools => "Pools",
             Self::Models => "Models",
             Self::Ranking => "Ranking",
             Self::Routes => "Routes",
@@ -189,6 +193,7 @@ struct App {
     recipe_index: usize,
     recipe_slot_index: usize,
     alias_index: usize,
+    pool_index: usize,
     model_index: usize,
     ranking_model_index: usize,
     strength_index: usize,
@@ -205,6 +210,8 @@ struct App {
     recipe_target_picker: Option<RecipeTargetPicker>,
     alias_form: Option<AliasForm>,
     alias_target_picker: Option<AliasTargetPicker>,
+    pool_form: Option<PoolForm>,
+    pool_member_picker: Option<PoolMultiPicker>,
     quit_armed: bool,
 }
 
@@ -314,6 +321,56 @@ impl App {
         targets
     }
 
+    fn pool_member_candidates(&self) -> Vec<String> {
+        let mut members = self
+            .catalog
+            .models
+            .iter()
+            .filter(|model| !model.is_audio_service())
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>();
+        members.extend(
+            self.editor
+                .config
+                .routing
+                .models
+                .iter()
+                .filter(|profile| {
+                    !profile.model.contains('*')
+                        && self
+                            .editor
+                            .config
+                            .static_audio_service(&profile.model)
+                            .is_none()
+                })
+                .map(|profile| profile.model.clone()),
+        );
+        members.extend(
+            self.editor
+                .config
+                .pools
+                .get(self.pool_index)
+                .into_iter()
+                .flat_map(|pool| pool.members.iter().cloned()),
+        );
+        members.sort();
+        members.dedup();
+        members
+    }
+
+    fn pool_realm_candidates(&self, pool: &PoolConfig) -> Vec<String> {
+        let mut realms = self
+            .catalog
+            .models
+            .iter()
+            .map(|model| model.realm.clone())
+            .collect::<Vec<_>>();
+        realms.extend(pool.allowed_realms.iter().cloned());
+        realms.sort();
+        realms.dedup();
+        realms
+    }
+
     fn selected_model(&self) -> Option<String> {
         reconcile_models(&self.editor.config, &self.catalog)
             .get(self.model_index)
@@ -358,6 +415,7 @@ impl App {
                 .map_or(0, |recipe| recipe.slots.len()),
         );
         self.alias_index = clamp_index(self.alias_index, self.editor.config.aliases.len());
+        self.pool_index = clamp_index(self.pool_index, self.editor.config.pools.len());
         self.model_index = clamp_index(
             self.model_index,
             reconcile_models(&self.editor.config, &self.catalog).len(),
@@ -459,6 +517,9 @@ impl App {
                 self.alias_index =
                     move_index(self.alias_index, self.editor.config.aliases.len(), delta)
             }
+            Tab::Pools => {
+                self.pool_index = move_index(self.pool_index, self.editor.config.pools.len(), delta)
+            }
             Tab::Models => {
                 self.model_index = move_index(
                     self.model_index,
@@ -545,6 +606,81 @@ impl App {
             selected,
         });
         self.status = "Choose the alias's one exact target; type to filter.".to_owned();
+    }
+
+    fn start_pool_form(&mut self, existing: bool) {
+        let (pool, original_id) = if existing {
+            let Some(pool) = self.editor.config.pools.get(self.pool_index).cloned() else {
+                self.status = "Select a pool first.".to_owned();
+                return;
+            };
+            let id = pool.id.clone();
+            (pool, Some(id))
+        } else {
+            let candidates = self.pool_member_candidates();
+            if candidates.is_empty() {
+                self.status =
+                    "Discover or retain at least one model before adding a pool.".to_owned();
+                return;
+            }
+            let mut id = "chat".to_owned();
+            let mut counter = 2;
+            while self.editor.config.pools.iter().any(|pool| pool.id == id) {
+                id = format!("chat-{counter}");
+                counter += 1;
+            }
+            (
+                PoolConfig {
+                    title: title_from_id(&id),
+                    id,
+                    members: candidates.into_iter().take(2).collect(),
+                    allowed_realms: vec![],
+                    selection: PoolSelection::Affinity,
+                    session_ttl_seconds: 900,
+                    max_inflight: None,
+                    context_length: None,
+                    disabled: false,
+                },
+                None,
+            )
+        };
+        self.pool_form = Some(PoolForm {
+            pool,
+            original_id,
+            field: 0,
+            error: None,
+        });
+    }
+
+    fn start_pool_member_picker(&mut self, kind: PoolPickerKind) {
+        let Some(pool) = self.editor.config.pools.get(self.pool_index).cloned() else {
+            self.status = "Select a pool first.".to_owned();
+            return;
+        };
+        let candidates = match kind {
+            PoolPickerKind::Members => self.pool_member_candidates(),
+            PoolPickerKind::Realms => self.pool_realm_candidates(&pool),
+        };
+        if candidates.is_empty() {
+            self.status = "No candidates are available; press r to refresh discovery.".to_owned();
+            return;
+        }
+        self.pool_member_picker = Some(PoolMultiPicker {
+            pool_index: self.pool_index,
+            kind,
+            candidates,
+            query: String::new(),
+            selected: 0,
+        });
+        self.status = match kind {
+            PoolPickerKind::Members => {
+                "Toggle physical members with Space; a pool keeps at least one member.".to_owned()
+            }
+            PoolPickerKind::Realms => {
+                "Toggle allowed realms with Space; empty realms let provider realms decide."
+                    .to_owned()
+            }
+        };
     }
 
     fn start_client_form(&mut self, existing: bool) {
@@ -1066,6 +1202,122 @@ struct AliasTargetPicker {
     selected: usize,
 }
 
+struct PoolForm {
+    pool: PoolConfig,
+    original_id: Option<String>,
+    field: usize,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolPickerKind {
+    Members,
+    Realms,
+}
+
+struct PoolMultiPicker {
+    pool_index: usize,
+    kind: PoolPickerKind,
+    candidates: Vec<String>,
+    query: String,
+    selected: usize,
+}
+
+impl PoolMultiPicker {
+    fn filtered_candidates(&self) -> Vec<&str> {
+        let query = self.query.to_ascii_lowercase();
+        self.candidates
+            .iter()
+            .filter(|candidate| query.is_empty() || candidate.to_ascii_lowercase().contains(&query))
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn clamp(&mut self) {
+        self.selected = clamp_index(self.selected, self.filtered_candidates().len());
+    }
+}
+
+enum PoolPickerAction {
+    Continue,
+    Cancel,
+    Toggle(String),
+}
+
+fn pool_selection_name(selection: PoolSelection) -> &'static str {
+    match selection {
+        PoolSelection::Affinity => "affinity",
+        PoolSelection::LeastLoaded => "least_loaded",
+        PoolSelection::RoundRobin => "round_robin",
+    }
+}
+
+fn handle_pool_form(form: &mut PoolForm, key: KeyEvent) -> FormAction {
+    match key.code {
+        KeyCode::Esc => FormAction::Cancel,
+        KeyCode::Enter => FormAction::Save,
+        KeyCode::Tab | KeyCode::Down => {
+            form.field = (form.field + 1) % PoolForm::FIELD_NAMES.len();
+            FormAction::Continue
+        }
+        KeyCode::BackTab | KeyCode::Up => {
+            form.field = form
+                .field
+                .checked_sub(1)
+                .unwrap_or(PoolForm::FIELD_NAMES.len() - 1);
+            FormAction::Continue
+        }
+        KeyCode::Left if (2..=5).contains(&form.field) => {
+            form.cycle_field(form.field, -1);
+            FormAction::Continue
+        }
+        KeyCode::Right if (2..=5).contains(&form.field) => {
+            form.cycle_field(form.field, 1);
+            FormAction::Continue
+        }
+        KeyCode::Char(' ') if form.field == 6 => {
+            form.pool.disabled = !form.pool.disabled;
+            FormAction::Continue
+        }
+        code => {
+            form.edit_text(code);
+            FormAction::Continue
+        }
+    }
+}
+
+fn handle_pool_member_picker(picker: &mut PoolMultiPicker, key: KeyEvent) -> PoolPickerAction {
+    match key.code {
+        KeyCode::Esc => PoolPickerAction::Cancel,
+        KeyCode::Char(' ') | KeyCode::Enter => picker
+            .filtered_candidates()
+            .get(picker.selected)
+            .map(|candidate| PoolPickerAction::Toggle((*candidate).to_owned()))
+            .unwrap_or(PoolPickerAction::Continue),
+        KeyCode::Down => {
+            picker.selected = move_index(picker.selected, picker.filtered_candidates().len(), 1);
+            PoolPickerAction::Continue
+        }
+        KeyCode::Up => {
+            picker.selected = move_index(picker.selected, picker.filtered_candidates().len(), -1);
+            PoolPickerAction::Continue
+        }
+        KeyCode::Backspace => {
+            picker.query.pop();
+            picker.selected = 0;
+            picker.clamp();
+            PoolPickerAction::Continue
+        }
+        KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            picker.query.push(character);
+            picker.selected = 0;
+            picker.clamp();
+            PoolPickerAction::Continue
+        }
+        _ => PoolPickerAction::Continue,
+    }
+}
+
 impl RecipeTargetPicker {
     fn filtered_targets(&self) -> Vec<&str> {
         let query = self.query.to_ascii_lowercase();
@@ -1270,6 +1522,109 @@ impl AliasForm {
     }
 }
 
+impl PoolForm {
+    const FIELD_NAMES: [&'static str; 8] = [
+        "ID",
+        "Display title",
+        "Selection",
+        "Session TTL (s)",
+        "Max in-flight",
+        "Context contract",
+        "Disabled",
+        "Members",
+    ];
+
+    fn value(&self, field: usize) -> String {
+        match field {
+            0 => self.pool.id.clone(),
+            1 => self.pool.title.clone(),
+            2 => pool_selection_name(self.pool.selection).to_owned(),
+            3 => self.pool.session_ttl_seconds.to_string(),
+            4 => self
+                .pool
+                .max_inflight
+                .map(|limit| limit.to_string())
+                .unwrap_or_else(|| "unlimited".to_owned()),
+            5 => self
+                .pool
+                .context_length
+                .map(format_context_length)
+                .unwrap_or_else(|| "weakest member".to_owned()),
+            6 => if self.pool.disabled { "yes" } else { "no" }.to_owned(),
+            7 => format!(
+                "{} member(s) · {} realm(s) — use m/g on the Pools screen",
+                self.pool.members.len(),
+                self.pool.allowed_realms.len()
+            ),
+            _ => String::new(),
+        }
+    }
+
+    fn edit_text(&mut self, code: KeyCode) {
+        let mut text = self.value(self.field);
+        match code {
+            KeyCode::Char(character) => text.push(character),
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            _ => return,
+        }
+        match self.field {
+            0 => {
+                let previous_id = self.pool.id.clone();
+                let generated_title = title_from_id(&previous_id);
+                self.pool.id = text;
+                if self.pool.title == generated_title {
+                    self.pool.title = title_from_id(&self.pool.id);
+                }
+            }
+            1 => self.pool.title = text,
+            _ => {}
+        }
+    }
+
+    fn cycle_field(&mut self, field: usize, delta: isize) {
+        match field {
+            2 => {
+                const CHOICES: [PoolSelection; 3] = [
+                    PoolSelection::Affinity,
+                    PoolSelection::LeastLoaded,
+                    PoolSelection::RoundRobin,
+                ];
+                let current = CHOICES
+                    .iter()
+                    .position(|choice| *choice == self.pool.selection)
+                    .unwrap_or(0);
+                let next = (current as isize + delta).rem_euclid(CHOICES.len() as isize) as usize;
+                self.pool.selection = CHOICES[next];
+            }
+            3 => {
+                const TIERS: [u64; 6] = [60, 300, 900, 3600, 21_600, 86_400];
+                let current = TIERS
+                    .iter()
+                    .position(|ttl| *ttl == self.pool.session_ttl_seconds)
+                    .unwrap_or(0);
+                let next = (current as isize + delta).rem_euclid(TIERS.len() as isize) as usize;
+                self.pool.session_ttl_seconds = TIERS[next];
+            }
+            4 => {
+                const TIERS: [Option<usize>; 6] =
+                    [None, Some(1), Some(2), Some(4), Some(8), Some(16)];
+                let current = TIERS
+                    .iter()
+                    .position(|tier| *tier == self.pool.max_inflight)
+                    .unwrap_or(0);
+                let next = (current as isize + delta).rem_euclid(TIERS.len() as isize) as usize;
+                self.pool.max_inflight = TIERS[next];
+            }
+            5 => {
+                self.pool.context_length = next_context_tier(self.pool.context_length, delta > 0);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub async fn run(path: impl AsRef<Path>, offline: bool) -> Result<()> {
     let path = path.as_ref();
     let editor = ConfigEditor::load(path)?;
@@ -1298,6 +1653,9 @@ pub async fn run(path: impl AsRef<Path>, offline: bool) -> Result<()> {
         report,
         tab: 0,
         provider_index: 0,
+        pool_index: 0,
+        pool_form: None,
+        pool_member_picker: None,
         client_index: 0,
         recipe_index: 0,
         recipe_slot_index: 0,
@@ -1562,6 +1920,64 @@ async fn event_loop(
                         Err(error) => {
                             app.status = format!("Could not update alias target: {error:#}")
                         }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(form) = app.pool_form.as_mut() {
+            match handle_pool_form(form, key) {
+                FormAction::Continue => {}
+                FormAction::Cancel => {
+                    app.pool_form = None;
+                    app.status = "Pool edit cancelled.".to_owned();
+                }
+                FormAction::Save => {
+                    let form = app.pool_form.take().expect("pool form exists");
+                    let pool = form.pool.clone();
+                    match app.editor.upsert_pool(pool, form.original_id.as_deref()) {
+                        Ok(()) => {
+                            if form.original_id.is_none() {
+                                app.pool_index = app.editor.config.pools.len().saturating_sub(1);
+                            }
+                            app.status = format!(
+                                "Pool '{}' staged with {} member(s).",
+                                form.pool.id,
+                                form.pool.members.len()
+                            );
+                            app.clamp_selections();
+                        }
+                        Err(error) => {
+                            let mut form = form;
+                            form.error = Some(error.to_string());
+                            app.pool_form = Some(form);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(picker) = app.pool_member_picker.as_mut() {
+            match handle_pool_member_picker(picker, key) {
+                PoolPickerAction::Continue => {}
+                PoolPickerAction::Cancel => {
+                    app.pool_member_picker = None;
+                    app.status = "Pool membership selection cancelled.".to_owned();
+                }
+                PoolPickerAction::Toggle(candidate) => {
+                    let picker = app.pool_member_picker.as_ref().expect("pool picker exists");
+                    let (pool_index, kind) = (picker.pool_index, picker.kind);
+                    let staged = match kind {
+                        PoolPickerKind::Members => {
+                            app.editor.toggle_pool_member(pool_index, &candidate)
+                        }
+                        PoolPickerKind::Realms => {
+                            app.editor.toggle_pool_realm(pool_index, &candidate)
+                        }
+                    };
+                    match staged {
+                        Ok(()) => app.status = format!("Staged '{candidate}' on the pool."),
+                        Err(error) => app.status = format!("Could not update pool: {error:#}"),
                     }
                 }
             }
@@ -1968,6 +2384,93 @@ async fn event_loop(
                     Err(error) => app.status = format!("Could not remove alias: {error:#}"),
                 }
             }
+            KeyCode::Char('a') if app.tab() == Tab::Pools => app.start_pool_form(false),
+            KeyCode::Char('e') if app.tab() == Tab::Pools => app.start_pool_form(true),
+            KeyCode::Char('m') if app.tab() == Tab::Pools => {
+                app.start_pool_member_picker(PoolPickerKind::Members);
+            }
+            KeyCode::Char('g') if app.tab() == Tab::Pools => {
+                app.start_pool_member_picker(PoolPickerKind::Realms);
+            }
+            KeyCode::Char('s') if app.tab() == Tab::Pools => {
+                match app.editor.cycle_pool_selection(app.pool_index) {
+                    Ok(selection) => {
+                        app.status = format!(
+                            "Pool selection staged as '{}'.",
+                            pool_selection_name(selection)
+                        )
+                    }
+                    Err(error) => app.status = format!("Could not update pool: {error:#}"),
+                }
+            }
+            KeyCode::Char('[') if app.tab() == Tab::Pools => {
+                match app.editor.cycle_pool_context_length(app.pool_index, false) {
+                    Ok(Some(tokens)) => {
+                        app.status = format!(
+                            "Pool context contract staged at {}.",
+                            format_context_length(tokens)
+                        )
+                    }
+                    Ok(None) => {
+                        app.status =
+                            "Pool context will be inherited from its weakest member.".to_owned()
+                    }
+                    Err(error) => app.status = format!("Could not update pool: {error:#}"),
+                }
+            }
+            KeyCode::Char(']') if app.tab() == Tab::Pools => {
+                match app.editor.cycle_pool_context_length(app.pool_index, true) {
+                    Ok(Some(tokens)) => {
+                        app.status = format!(
+                            "Pool context contract staged at {}.",
+                            format_context_length(tokens)
+                        )
+                    }
+                    Ok(None) => {
+                        app.status =
+                            "Pool context will be inherited from its weakest member.".to_owned()
+                    }
+                    Err(error) => app.status = format!("Could not update pool: {error:#}"),
+                }
+            }
+            KeyCode::Char('t') if app.tab() == Tab::Pools => {
+                match app.editor.cycle_pool_session_ttl(app.pool_index) {
+                    Ok(seconds) => {
+                        app.status =
+                            format!("Pool affinity pins will idle-expire after {seconds}s.")
+                    }
+                    Err(error) => app.status = format!("Could not update pool: {error:#}"),
+                }
+            }
+            KeyCode::Char('n') if app.tab() == Tab::Pools => {
+                match app.editor.cycle_pool_max_inflight(app.pool_index, true) {
+                    Ok(Some(limit)) => {
+                        app.status =
+                            format!("Pool members deferred beyond {limit} in-flight request(s).")
+                    }
+                    Ok(None) => {
+                        app.status =
+                            "Pool members accept unlimited in-flight requests; runtimes queue."
+                                .to_owned()
+                    }
+                    Err(error) => app.status = format!("Could not update pool: {error:#}"),
+                }
+            }
+            KeyCode::Char('d') if app.tab() == Tab::Pools => {
+                match app.editor.toggle_pool_disabled(app.pool_index) {
+                    Ok(()) => app.status = "Pool enabled state toggled.".to_owned(),
+                    Err(error) => app.status = format!("Could not update pool: {error:#}"),
+                }
+            }
+            KeyCode::Char('x') if app.tab() == Tab::Pools => {
+                match app.editor.remove_pool(app.pool_index) {
+                    Ok(pool) => {
+                        app.status = format!("Removed pool '{}'.", pool.id);
+                        app.clamp_selections();
+                    }
+                    Err(error) => app.status = format!("Could not remove pool: {error:#}"),
+                }
+            }
             KeyCode::Char(character @ '1'..='5') if app.tab() == Tab::Models => {
                 app.apply_archetype(character as usize - '1' as usize);
                 app.refresh_simulation().await;
@@ -2300,6 +2803,7 @@ fn draw(frame: &mut Frame, app: &App) {
         Tab::Clients => draw_clients(frame, app, areas[1]),
         Tab::Recipes => draw_recipes(frame, app, areas[1]),
         Tab::Aliases => draw_aliases(frame, app, areas[1]),
+        Tab::Pools => draw_pools(frame, app, areas[1]),
         Tab::Models => draw_models(frame, app, areas[1]),
         Tab::Ranking => draw_ranking(frame, app, areas[1]),
         Tab::Routes => draw_routes(frame, app, areas[1]),
@@ -2344,6 +2848,12 @@ fn draw(frame: &mut Frame, app: &App) {
     }
     if let Some(picker) = &app.alias_target_picker {
         draw_alias_target_picker(frame, picker);
+    }
+    if let Some(form) = &app.pool_form {
+        draw_pool_form(frame, form);
+    }
+    if let Some(picker) = &app.pool_member_picker {
+        draw_pool_member_picker(frame, picker, app);
     }
 }
 
@@ -2721,6 +3231,89 @@ fn draw_aliases(frame: &mut Frame, app: &App, area: Rect) {
             Block::default()
                 .borders(Borders::ALL)
                 .title(" Exact model pointers "),
+        ),
+        sections[1],
+    );
+}
+
+fn draw_pools(frame: &mut Frame, app: &App, area: Rect) {
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(8), Constraint::Length(7)])
+        .split(area);
+    let rows = app.editor.config.pools.iter().map(|pool| {
+        let available = app.catalog.pool_available_members(pool);
+        Row::new(vec![
+            Cell::from(pool.qualified_id()),
+            Cell::from(if pool.title.is_empty() {
+                pool.id.clone()
+            } else {
+                pool.title.clone()
+            }),
+            Cell::from(format!("{}/{}", available.len(), pool.members.len())),
+            Cell::from(pool_selection_name(pool.selection)),
+            Cell::from(format!("{}s", pool.session_ttl_seconds)),
+            Cell::from(
+                pool.max_inflight
+                    .map(|limit| limit.to_string())
+                    .unwrap_or_else(|| "unlimited".to_owned()),
+            ),
+            Cell::from(
+                pool.context_length
+                    .map(format_context_length)
+                    .unwrap_or_else(|| "inherit".to_owned()),
+            ),
+            Cell::from(if pool.disabled {
+                "disabled"
+            } else if available.is_empty() {
+                "no members"
+            } else {
+                "ready"
+            }),
+        ])
+    });
+    let table =
+        Table::new(
+            rows,
+            [
+                Constraint::Length(20),
+                Constraint::Length(20),
+                Constraint::Length(11),
+                Constraint::Length(12),
+                Constraint::Length(8),
+                Constraint::Length(10),
+                Constraint::Length(10),
+                Constraint::Length(11),
+            ],
+        )
+        .header(
+            Row::new([
+                "Pool",
+                "Title",
+                "Members",
+                "Selection",
+                "TTL",
+                "In-flight",
+                "Contract",
+                "State",
+            ])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
+        )
+        .row_highlight_style(Style::default().bg(Color::DarkGray))
+        .block(Block::default().borders(Borders::ALL).title(
+            " a add · e edit · m members · g realms · s selection · [/] context · t ttl · n in-flight · d disable · x remove ",
+        ));
+    let mut state = table_state(app.pool_index);
+    frame.render_stateful_widget(table, sections[0], &mut state);
+    frame.render_widget(
+        Paragraph::new(
+            "Pools publish as pool:<id>. Members are operator-declared equivalents; Infernaut picks one per request with affinity, least-loaded, or round-robin selection and never retries a different member mid-request. Affinity pins a conversation to its first member until the TTL expires, the member becomes unavailable, or capacity gates exclude it. When no member is eligible the pool fails closed, exactly like an alias with an unavailable target.",
+        )
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Interchangeable model pools "),
         ),
         sections[1],
     );
@@ -3534,6 +4127,121 @@ fn draw_alias_target_picker(frame: &mut Frame, picker: &AliasTargetPicker) {
     );
 }
 
+fn draw_pool_form(frame: &mut Frame, form: &PoolForm) {
+    let area = centered_rect(68, 38, frame.area());
+    frame.render_widget(Clear, area);
+    let rows = PoolForm::FIELD_NAMES
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            Row::new(vec![Cell::from(*name), Cell::from(form.value(index))]).style(
+                if index == form.field {
+                    Style::default().bg(Color::DarkGray).fg(Color::Cyan)
+                } else {
+                    Style::default()
+                },
+            )
+        });
+    let table = Table::new(rows, [Constraint::Length(18), Constraint::Min(28)]).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Edit interchangeable model pool "),
+    );
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(7)])
+        .split(area);
+    frame.render_widget(table, sections[0]);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "Tab fields · Enter stage · Esc cancel · ←/→ cycle selection, TTL, in-flight, and contract\n{}\nThe public model ID is pool:<id>. Members and realms are managed from the Pools screen with m and g. A pool never retries a different member mid-request.",
+            form.error
+                .as_deref()
+                .unwrap_or("Use a short, durable ID such as chat, fast, or heavy.")
+        ))
+        .wrap(Wrap { trim: true })
+        .block(Block::default().borders(Borders::ALL)),
+        sections[1],
+    );
+}
+
+fn draw_pool_member_picker(frame: &mut Frame, picker: &PoolMultiPicker, app: &App) {
+    let area = centered_rect(84, 82, frame.area());
+    frame.render_widget(Clear, area);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(4),
+        ])
+        .split(area);
+    frame.render_widget(
+        Paragraph::new(format!(
+            "Filter: {}{}",
+            picker.query,
+            if picker.query.is_empty() {
+                match picker.kind {
+                    PoolPickerKind::Members => "type a provider or model name",
+                    PoolPickerKind::Realms => "type a realm name",
+                }
+            } else {
+                ""
+            }
+        ))
+        .block(Block::default().borders(Borders::ALL).title(
+            if picker.kind == PoolPickerKind::Members {
+                " Manage pool members "
+            } else {
+                " Manage pool realms "
+            },
+        )),
+        sections[0],
+    );
+    let pool = app.editor.config.pools.get(picker.pool_index);
+    let filtered = picker.filtered_candidates();
+    let rows = filtered.iter().map(|candidate| {
+        let selected = pool.is_some_and(|pool| match picker.kind {
+            PoolPickerKind::Members => pool.members.iter().any(|member| member == candidate),
+            PoolPickerKind::Realms => pool.allowed_realms.iter().any(|realm| realm == candidate),
+        });
+        Row::new(vec![Cell::from(if selected {
+            format!("[x] {candidate}")
+        } else {
+            format!("[ ] {candidate}")
+        })])
+    });
+    let table = Table::new(rows, [Constraint::Percentage(100)])
+        .header(
+            Row::new([format!(
+                "{} ({} matches)",
+                match picker.kind {
+                    PoolPickerKind::Members => "Physical models",
+                    PoolPickerKind::Realms => "Realms",
+                },
+                filtered.len()
+            )])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
+        )
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(Block::default().borders(Borders::ALL));
+    let mut state = table_state(picker.selected);
+    frame.render_stateful_widget(table, sections[1], &mut state);
+    frame.render_widget(
+        Paragraph::new(
+            "↑/↓ select · type to filter · Space toggle · Backspace edit · Esc close\nToggles are validated immediately; the last member cannot be removed.",
+        )
+        .wrap(Wrap { trim: true })
+        .block(Block::default().borders(Borders::ALL)),
+        sections[2],
+    );
+}
+
 fn model_context_display(
     model: &crate::catalog::DiscoveredModel,
     staged_override: Option<u64>,
@@ -3951,6 +4659,45 @@ mod tests {
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
             ),
             TargetPickerAction::Select(target) if target == "meridian/qwen-small"
+        ));
+    }
+
+    #[test]
+    fn pool_form_cycles_tiered_fields_and_saves() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut form = PoolForm {
+            pool: PoolConfig {
+                id: "work".into(),
+                title: "Work".into(),
+                members: vec!["lab/alpha".into()],
+                allowed_realms: vec![],
+                selection: PoolSelection::Affinity,
+                session_ttl_seconds: 3600,
+                max_inflight: None,
+                context_length: None,
+                disabled: false,
+            },
+            original_id: None,
+            field: 2,
+            error: None,
+        };
+        handle_pool_form(&mut form, key(KeyCode::Right));
+        assert_eq!(form.pool.selection, PoolSelection::LeastLoaded);
+        form.field = 3;
+        handle_pool_form(&mut form, key(KeyCode::Right));
+        assert_eq!(form.pool.session_ttl_seconds, 21_600);
+        form.field = 4;
+        handle_pool_form(&mut form, key(KeyCode::Right));
+        assert_eq!(form.pool.max_inflight, Some(1));
+        form.field = 5;
+        handle_pool_form(&mut form, key(KeyCode::Right));
+        assert_eq!(form.pool.context_length, Some(32 * 1024));
+        form.field = 6;
+        handle_pool_form(&mut form, key(KeyCode::Char(' ')));
+        assert!(form.pool.disabled);
+        assert!(matches!(
+            handle_pool_form(&mut form, key(KeyCode::Enter)),
+            FormAction::Save
         ));
     }
 }

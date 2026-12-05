@@ -18,6 +18,12 @@ the project intends to use [Semantic Versioning](https://semver.org/).
 - Local and cloud provider discovery with explicit privacy realms.
 - Deterministic physical IDs, virtual routes, exact aliases, and harness
   recipes.
+- Model pools: operator-declared interchangeable members behind one `pool/`
+  name with conversation affinity, least-loaded, or round-robin selection,
+  in-flight caps, realm and context contracts, and fail-closed
+  `pool_no_eligible_member` behavior; aliases and recipe slots may target
+  pools. The configurator's Pools screen manages members, realms, selection,
+  TTL, in-flight caps, and context contracts.
 - Adaptive routing, context contracts, compression dispatch, and tool-loop
   pinning.
 - Guided configuration TUI and read-only Infernaut Mission Control observer.

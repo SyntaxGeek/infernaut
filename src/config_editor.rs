@@ -16,10 +16,10 @@ use crate::{
     catalog::Catalog,
     config::{
         AudioService, ClientConfig, Config, LoadedModelPreference, ModelAliasConfig,
-        NoEligibleModel, PrivacyMode, ProviderConfig, ProviderKind, RecipeConfig, RecipeKind,
-        RecipeProtocol, RecipeReasoningEffort, RecipeSlotConfig, RecipeSlotTrigger, RouteConfig,
-        RouteStrategy, RoutingEffort, RoutingMode, RoutingModelConfig, RoutingModelRole,
-        RoutingModelTraits, RoutingTask,
+        NoEligibleModel, PoolConfig, PoolSelection, PrivacyMode, ProviderConfig, ProviderKind,
+        RecipeConfig, RecipeKind, RecipeProtocol, RecipeReasoningEffort, RecipeSlotConfig,
+        RecipeSlotTrigger, RouteConfig, RouteStrategy, RoutingEffort, RoutingMode,
+        RoutingModelConfig, RoutingModelRole, RoutingModelTraits, RoutingTask,
     },
 };
 
@@ -125,7 +125,7 @@ const CONTEXT_TIERS: [Option<u64>; 7] = [
     Some(1024 * 1024),
 ];
 
-fn next_context_tier(current: Option<u64>, forward: bool) -> Option<u64> {
+pub(crate) fn next_context_tier(current: Option<u64>, forward: bool) -> Option<u64> {
     let current = current.unwrap_or(0);
     let exact = CONTEXT_TIERS
         .iter()
@@ -1552,6 +1552,236 @@ impl ConfigEditor {
         Ok(removed)
     }
 
+    pub fn upsert_pool(&mut self, pool: PoolConfig, original_id: Option<&str>) -> Result<()> {
+        let original_id = original_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| pool.id.clone());
+        let mut candidate = self.config.clone();
+        if let Some(position) = candidate
+            .pools
+            .iter()
+            .position(|current| current.id == original_id)
+        {
+            candidate.pools[position] = pool;
+        } else {
+            candidate.pools.push(pool);
+        }
+        candidate.validate()?;
+        self.config = candidate;
+        self.sync_pools();
+        Ok(())
+    }
+
+    pub fn toggle_pool_member(&mut self, index: usize, member: &str) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let pool = candidate
+            .pools
+            .get_mut(index)
+            .context("no pool is selected")?;
+        if let Some(position) = pool.members.iter().position(|current| current == member) {
+            pool.members.remove(position);
+        } else {
+            pool.members.push(member.to_owned());
+        }
+        candidate.validate()?;
+        self.config = candidate;
+        self.sync_pools();
+        Ok(())
+    }
+
+    pub fn toggle_pool_realm(&mut self, index: usize, realm: &str) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let pool = candidate
+            .pools
+            .get_mut(index)
+            .context("no pool is selected")?;
+        if let Some(position) = pool
+            .allowed_realms
+            .iter()
+            .position(|current| current == realm)
+        {
+            pool.allowed_realms.remove(position);
+        } else {
+            pool.allowed_realms.push(realm.to_owned());
+            pool.allowed_realms.sort();
+        }
+        candidate.validate()?;
+        self.config = candidate;
+        self.sync_pools();
+        Ok(())
+    }
+
+    pub fn cycle_pool_selection(&mut self, index: usize) -> Result<PoolSelection> {
+        let mut candidate = self.config.clone();
+        let pool = candidate
+            .pools
+            .get_mut(index)
+            .context("no pool is selected")?;
+        pool.selection = match pool.selection {
+            PoolSelection::Affinity => PoolSelection::LeastLoaded,
+            PoolSelection::LeastLoaded => PoolSelection::RoundRobin,
+            PoolSelection::RoundRobin => PoolSelection::Affinity,
+        };
+        let selection = pool.selection;
+        candidate.validate()?;
+        self.config = candidate;
+        self.sync_pools();
+        Ok(selection)
+    }
+
+    pub fn cycle_pool_context_length(
+        &mut self,
+        index: usize,
+        forward: bool,
+    ) -> Result<Option<u64>> {
+        let mut candidate = self.config.clone();
+        let pool = candidate
+            .pools
+            .get_mut(index)
+            .context("no pool is selected")?;
+        pool.context_length = next_context_tier(pool.context_length, forward);
+        let selected = pool.context_length;
+        candidate.validate()?;
+        self.config = candidate;
+        self.sync_pools();
+        Ok(selected)
+    }
+
+    pub fn cycle_pool_session_ttl(&mut self, index: usize) -> Result<u64> {
+        const TIERS: [u64; 6] = [60, 300, 900, 3600, 21_600, 86_400];
+        let mut candidate = self.config.clone();
+        let pool = candidate
+            .pools
+            .get_mut(index)
+            .context("no pool is selected")?;
+        let current = TIERS
+            .iter()
+            .position(|ttl| *ttl == pool.session_ttl_seconds)
+            .unwrap_or(0);
+        pool.session_ttl_seconds = TIERS[(current + 1) % TIERS.len()];
+        let ttl = pool.session_ttl_seconds;
+        candidate.validate()?;
+        self.config = candidate;
+        self.sync_pools();
+        Ok(ttl)
+    }
+
+    pub fn cycle_pool_max_inflight(
+        &mut self,
+        index: usize,
+        forward: bool,
+    ) -> Result<Option<usize>> {
+        const TIERS: [Option<usize>; 6] = [None, Some(1), Some(2), Some(4), Some(8), Some(16)];
+        let mut candidate = self.config.clone();
+        let pool = candidate
+            .pools
+            .get_mut(index)
+            .context("no pool is selected")?;
+        let current = TIERS
+            .iter()
+            .position(|tier| *tier == pool.max_inflight)
+            .unwrap_or(0);
+        let next = (current as isize + if forward { 1 } else { -1 })
+            .rem_euclid(TIERS.len() as isize) as usize;
+        pool.max_inflight = TIERS[next];
+        let selected = pool.max_inflight;
+        candidate.validate()?;
+        self.config = candidate;
+        self.sync_pools();
+        Ok(selected)
+    }
+
+    pub fn toggle_pool_disabled(&mut self, index: usize) -> Result<()> {
+        let mut candidate = self.config.clone();
+        let pool = candidate
+            .pools
+            .get_mut(index)
+            .context("no pool is selected")?;
+        pool.disabled = !pool.disabled;
+        candidate.validate()?;
+        self.config = candidate;
+        self.sync_pools();
+        Ok(())
+    }
+
+    pub fn remove_pool(&mut self, index: usize) -> Result<PoolConfig> {
+        let pool = self
+            .config
+            .pools
+            .get(index)
+            .cloned()
+            .context("no pool is selected")?;
+        let qualified = pool.qualified_id();
+        if let Some(alias) = self
+            .config
+            .aliases
+            .iter()
+            .find(|alias| alias.target == qualified)
+        {
+            anyhow::bail!(
+                "pool '{}' is still targeted by alias '{}'; retarget the alias first",
+                pool.id,
+                alias.id
+            );
+        }
+        if let Some((recipe, slot)) = self
+            .config
+            .recipes
+            .iter()
+            .flat_map(|recipe| recipe.slots.iter().map(move |slot| (recipe, slot)))
+            .find(|(_recipe, slot)| slot.target == qualified)
+        {
+            anyhow::bail!(
+                "pool '{}' is still targeted by recipe '{}' slot '{}'; retarget the slot first",
+                pool.id,
+                recipe.id,
+                slot.id
+            );
+        }
+        let removed = self.config.pools.remove(index);
+        self.config.validate()?;
+        self.sync_pools();
+        Ok(removed)
+    }
+
+    fn sync_pools(&mut self) {
+        let mut pools = ArrayOfTables::new();
+        for pool in &self.config.pools {
+            let mut table = Table::new();
+            table["id"] = value(&pool.id);
+            if !pool.title.is_empty() {
+                table["title"] = value(&pool.title);
+            }
+            let mut members = Array::new();
+            for member in &pool.members {
+                members.push(member.as_str());
+            }
+            table["members"] = value(members);
+            let mut realms = Array::new();
+            for realm in &pool.allowed_realms {
+                realms.push(realm.as_str());
+            }
+            if !realms.is_empty() {
+                table["allowed_realms"] = value(realms);
+            }
+            table["selection"] = value(match pool.selection {
+                PoolSelection::Affinity => "affinity",
+                PoolSelection::LeastLoaded => "least_loaded",
+                PoolSelection::RoundRobin => "round_robin",
+            });
+            table["session_ttl_seconds"] = value(pool.session_ttl_seconds as i64);
+            if let Some(max_inflight) = pool.max_inflight {
+                table["max_inflight"] = value(max_inflight as i64);
+            }
+            if let Some(context_length) = pool.context_length {
+                table["context_length"] = value(context_length as i64);
+            }
+            set_bool(&mut table, "disabled", pool.disabled);
+            pools.push(table);
+        }
+        self.document["pools"] = Item::ArrayOfTables(pools);
+    }
+
     pub fn rendered(&self) -> String {
         self.document.to_string()
     }
@@ -2086,6 +2316,74 @@ pub async fn doctor_config(
                     route.id, pool.below_contract
                 ),
             });
+        }
+    }
+    for pool in config.pools.iter().filter(|pool| !pool.disabled) {
+        let available = catalog.pool_available_members(pool);
+        if available.is_empty() {
+            issues.push(DoctorIssue {
+                severity: "error",
+                code: "pool_no_available_members",
+                message: format!(
+                    "pool '{}' has no members in the current catalog; requests will fail closed",
+                    pool.id
+                ),
+            });
+        } else if available.len() < pool.members.len() {
+            let missing = pool
+                .members
+                .iter()
+                .filter(|member| !available.contains(member))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            issues.push(DoctorIssue {
+                severity: "warning",
+                code: "pool_member_unavailable",
+                message: format!(
+                    "pool '{}' is missing members: {missing}; the pool continues with the remaining members",
+                    pool.id
+                ),
+            });
+        }
+        if let Some(contract) = pool.context_length {
+            let excluded = available
+                .iter()
+                .filter(|member| {
+                    catalog
+                        .models
+                        .iter()
+                        .find(|model| model.id == **member)
+                        .and_then(crate::catalog::DiscoveredModel::context_length)
+                        .is_none_or(|reported| reported < contract)
+                })
+                .count();
+            if excluded > 0 {
+                issues.push(DoctorIssue {
+                    severity: "warning",
+                    code: "pool_context_contract_excludes_members",
+                    message: format!(
+                        "pool '{}' requires context_length = {contract}, but excludes {excluded} of its {} available members that report less or no context",
+                        pool.id,
+                        available.len()
+                    ),
+                });
+            }
+        }
+        for member in &available {
+            if let Some(model) = catalog.models.iter().find(|model| model.id == *member)
+                && !pool.allowed_realms.is_empty()
+                && !pool.allowed_realms.contains(&model.realm)
+            {
+                issues.push(DoctorIssue {
+                    severity: "warning",
+                    code: "pool_member_realm_excluded",
+                    message: format!(
+                        "pool '{}' member '{member}' has realm '{}' outside the pool's allowed realms",
+                        pool.id, model.realm
+                    ),
+                });
+            }
         }
     }
     for alias in config.aliases.iter().filter(|alias| !alias.disabled) {
@@ -2738,6 +3036,67 @@ base_url = "http://127.0.0.1:8000/v1"
         assert!(rendered.contains("id = \"background\""));
         assert!(rendered.contains("trigger = \"classifier\""));
         assert_eq!(validated.clients[0].recipe.as_deref(), Some("claude-lab"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pool_operations_roundtrip_and_guard_references() {
+        let directory = std::env::temp_dir().join(format!(
+            "infernaut-pool-editor-test-{}-{}",
+            std::process::id(),
+            unix_time()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("infernaut.toml");
+        fs::write(
+            &path,
+            r#"[[providers]]
+id = "lab"
+base_url = "http://127.0.0.1:8000/v1"
+[[aliases]]
+id = "chat"
+target = "pool/work"
+[[pools]]
+id = "work"
+members = ["lab/alpha"]
+"#,
+        )
+        .unwrap();
+        let mut editor = ConfigEditor::load(&path).unwrap();
+        assert!(
+            editor
+                .remove_pool(0)
+                .unwrap_err()
+                .to_string()
+                .contains("still targeted by alias 'chat'")
+        );
+        editor.toggle_pool_member(0, "lab/beta").unwrap();
+        assert!(matches!(
+            editor.cycle_pool_selection(0).unwrap(),
+            PoolSelection::LeastLoaded
+        ));
+        assert_eq!(editor.cycle_pool_session_ttl(0).unwrap(), 21_600);
+        assert_eq!(editor.cycle_pool_max_inflight(0, true).unwrap(), Some(1));
+        assert_eq!(
+            editor.cycle_pool_context_length(0, true).unwrap(),
+            Some(32 * 1024)
+        );
+        editor.toggle_pool_realm(0, "local").unwrap();
+        editor.toggle_pool_disabled(0).unwrap();
+        editor.toggle_pool_disabled(0).unwrap();
+        let rendered = editor.rendered();
+        assert!(rendered.contains("[[pools]]"));
+        assert!(rendered.contains("selection = \"least_loaded\""));
+        assert!(rendered.contains("lab/alpha"));
+        assert!(rendered.contains("lab/beta"));
+        assert!(rendered.contains("allowed_realms = [\"local\"]"));
+        assert!(rendered.contains("session_ttl_seconds = 21600"));
+        assert!(rendered.contains("max_inflight = 1"));
+        assert!(rendered.contains("context_length = 32768"));
+        assert!(editor.validate_rendered().is_ok());
+        editor.toggle_pool_member(0, "lab/alpha").unwrap();
+        assert!(editor.toggle_pool_member(0, "lab/beta").is_err());
+        assert_eq!(editor.config.pools[0].members, vec!["lab/beta".to_owned()]);
         fs::remove_dir_all(directory).unwrap();
     }
 

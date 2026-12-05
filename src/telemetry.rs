@@ -66,6 +66,8 @@ pub struct TelemetryEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_model: Option<String>,
@@ -107,6 +109,7 @@ pub struct RequestTelemetry {
     pub client: ClientIdentity,
     pub requested_model: String,
     pub route: Option<String>,
+    pub pool: Option<String>,
     pub provider: Option<String>,
     pub resolved_model: Option<String>,
     pub realm: Option<String>,
@@ -131,6 +134,7 @@ impl RequestTelemetry {
             client: self.client.clone(),
             requested_model: self.requested_model.clone(),
             route: self.route.clone(),
+            pool: self.pool.clone(),
             provider: self.provider.clone(),
             resolved_model: self.resolved_model.clone(),
             realm: self.realm.clone(),
@@ -446,6 +450,7 @@ mod tests {
             },
             requested_model: "route:private:auto".into(),
             route: Some("route:private:auto".into()),
+            pool: None,
             provider: None,
             resolved_model: None,
             realm: None,
@@ -510,6 +515,7 @@ mod tests {
             },
             requested_model: "route:private:auto".into(),
             route: Some("route:private:auto".into()),
+            pool: None,
             provider: Some("agamotto".into()),
             resolved_model: Some("agamotto/model".into()),
             realm: Some("local".into()),

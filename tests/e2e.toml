@@ -124,6 +124,16 @@ auto_load = false
 jit_load = true
 
 [[providers]]
+id = "mock2"
+kind = "lm_studio"
+title = "Mock replica provider"
+base_url = "http://127.0.0.1:18082/v1"
+realm = "local"
+priority = 5
+auto_load = false
+jit_load = true
+
+[[providers]]
 id = "llamacpp"
 kind = "llama_cpp"
 title = "Mock llama.cpp router"
@@ -220,3 +230,26 @@ allowed_realms = ["local"]
 candidates = ["speech/tts-1"]
 strategy = "first_available"
 on_no_eligible_model = "deny"
+
+[[pools]]
+id = "chat"
+title = "Interchangeable chat replicas"
+members = ["mock/alpha", "mock2/alpha"]
+allowed_realms = ["local"]
+selection = "affinity"
+session_ttl_seconds = 300
+
+[[pools]]
+id = "spin"
+title = "Round-robin chat replicas"
+members = ["mock/alpha", "mock2/alpha"]
+selection = "round_robin"
+
+[[pools]]
+id = "ghost"
+title = "Pool with no live members"
+members = ["mock/ghost-model"]
+
+[[aliases]]
+id = "chat"
+target = "pool/chat"

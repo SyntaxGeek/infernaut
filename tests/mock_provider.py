@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -364,4 +365,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    ThreadingHTTPServer(("127.0.0.1", 18080), Handler).serve_forever()
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 18080
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

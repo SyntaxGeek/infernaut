@@ -86,6 +86,8 @@ pub struct Config {
     #[serde(default)]
     pub aliases: Vec<ModelAliasConfig>,
     #[serde(default)]
+    pub pools: Vec<PoolConfig>,
+    #[serde(default)]
     pub plugins: Vec<PluginConfig>,
 }
 
@@ -869,6 +871,52 @@ impl RouteConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolSelection {
+    #[default]
+    Affinity,
+    LeastLoaded,
+    RoundRobin,
+}
+
+/// A set of operator-declared interchangeable model members. Unlike a route,
+/// a pool owns runtime selection state: in-flight counts and conversation
+/// affinity pins. Members are operator-asserted equivalents; Infernaut never
+/// verifies that members serve the same weights.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolConfig {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub allowed_realms: Vec<String>,
+    #[serde(default)]
+    pub selection: PoolSelection,
+    /// Idle-expiry lifetime for conversation affinity pins.
+    #[serde(default = "default_routing_session_ttl_seconds")]
+    pub session_ttl_seconds: u64,
+    /// Per-member in-flight ceiling. Members beyond it are deferred unless no
+    /// other member is eligible. Unlimited by default: runtimes queue.
+    #[serde(default)]
+    pub max_inflight: Option<usize>,
+    /// Stable context window advertised by this pool. Members must report at
+    /// least this capacity to be selected.
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+impl PoolConfig {
+    pub fn qualified_id(&self) -> String {
+        format!("pool/{}", self.id)
+    }
+}
+
 /// A stable, operator-owned model pointer. Unlike a route, an alias never
 /// classifies, ranks, or falls back: it resolves to exactly one configured
 /// physical model or virtual route and fails closed when that target cannot
@@ -1237,14 +1285,17 @@ impl Config {
         let mut provider_aliases: HashSet<String> = HashSet::new();
         for provider in &self.providers {
             validate_namespace_id("provider", &provider.id)?;
-            if matches!(provider.id.as_str(), "route" | "recipe" | "alias") {
+            if matches!(provider.id.as_str(), "route" | "recipe" | "alias" | "pool") {
                 bail!("provider id '{}' is reserved", provider.id);
             }
             if !provider_ids.insert(provider.id.clone()) {
                 bail!("duplicate provider id '{}'", provider.id);
             }
             validate_namespace_id("provider alias", provider.display_namespace())?;
-            if matches!(provider.display_namespace(), "route" | "recipe" | "alias") {
+            if matches!(
+                provider.display_namespace(),
+                "route" | "recipe" | "alias" | "pool"
+            ) {
                 bail!(
                     "provider alias '{}' is reserved",
                     provider.display_namespace()
@@ -1578,6 +1629,31 @@ impl Config {
                 );
             }
         }
+        let mut pool_ids = HashSet::new();
+        for pool in &self.pools {
+            validate_route_id(&pool.id)?;
+            if !pool_ids.insert(&pool.id) {
+                bail!("duplicate pool id '{}'", pool.id);
+            }
+            if pool.members.is_empty() {
+                bail!("pool '{}' must declare at least one member", pool.id);
+            }
+            if pool.context_length == Some(0) {
+                bail!(
+                    "pool '{}' context_length must be greater than zero",
+                    pool.id
+                );
+            }
+            for member in &pool.members {
+                validate_candidate_provider(&format!("pool '{}'", pool.id), member, &provider_ids)?;
+                if self.static_audio_service(member).is_some() {
+                    bail!(
+                        "pool '{}' cannot include audio service model '{member}'",
+                        pool.id
+                    );
+                }
+            }
+        }
         for rule in &self.routing.rules {
             if let Some(route) = &rule.route
                 && !self.routes.iter().any(|configured| configured.id == *route)
@@ -1640,6 +1716,10 @@ impl Config {
                 }) {
                     bail!("alias '{}' cannot target an audio route", alias.id);
                 }
+            } else if let Some(pool_id) = alias.target.strip_prefix("pool/") {
+                if self.pools.iter().all(|pool| pool.id != pool_id) {
+                    bail!("alias '{}' references unknown pool '{}'", alias.id, pool_id);
+                }
             } else {
                 validate_candidate_provider(
                     &format!("alias '{}'", alias.id),
@@ -1660,6 +1740,15 @@ impl Config {
                             recipe.id,
                             slot.id,
                             route_id
+                        );
+                    }
+                } else if let Some(pool_id) = slot.target.strip_prefix("pool/") {
+                    if self.pools.iter().all(|pool| pool.id != pool_id) {
+                        bail!(
+                            "recipe '{}' slot '{}' references unknown pool '{}'",
+                            recipe.id,
+                            slot.id,
+                            pool_id
                         );
                     }
                 } else {
@@ -1690,6 +1779,20 @@ impl Config {
         self.aliases
             .iter()
             .find(|alias| alias.id == id && !alias.disabled)
+    }
+
+    pub fn pool(&self, id: &str) -> Option<&PoolConfig> {
+        self.pools
+            .iter()
+            .find(|pool| pool.id == id && !pool.disabled)
+    }
+
+    pub fn requested_pool(&self, requested: &str) -> Option<&PoolConfig> {
+        self.pools.iter().find(|pool| {
+            !pool.disabled
+                && (pool.qualified_id() == requested
+                    || self.server.model_id_format.publish(&pool.qualified_id()) == requested)
+        })
     }
 
     pub fn requested_alias(&self, requested: &str) -> Option<&ModelAliasConfig> {
@@ -1887,8 +1990,57 @@ mod tests {
             }],
             routes: vec![],
             aliases: vec![],
+            pools: vec![],
             plugins: vec![],
         }
+    }
+
+    fn pool(id: &str, members: &[&str]) -> PoolConfig {
+        PoolConfig {
+            id: id.to_owned(),
+            title: String::new(),
+            members: members.iter().map(|member| (*member).to_owned()).collect(),
+            allowed_realms: vec![],
+            selection: PoolSelection::default(),
+            session_ttl_seconds: 3600,
+            max_inflight: None,
+            context_length: None,
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn pools_validate_membership_and_references() {
+        let mut config = base_config();
+        config.pools = vec![pool("chat", &["lmstudio/alpha", "lmstudio/beta"])];
+        config.aliases.push(ModelAliasConfig {
+            id: "chat".into(),
+            title: String::new(),
+            target: "pool/chat".into(),
+            context_length: None,
+            disabled: false,
+        });
+        assert!(config.validate().is_ok());
+
+        let mut duplicate = config.clone();
+        duplicate.pools.push(pool("chat", &["lmstudio/alpha"]));
+        assert!(duplicate.validate().is_err());
+
+        let mut empty = config.clone();
+        empty.pools[0].members.clear();
+        assert!(empty.validate().is_err());
+
+        let mut nested = config.clone();
+        nested.pools[0].members.push("pool/chat".into());
+        assert!(nested.validate().is_err());
+
+        let mut route_member = config.clone();
+        route_member.pools[0].members.push("route/private".into());
+        assert!(route_member.validate().is_err());
+
+        let mut unknown_target = config.clone();
+        unknown_target.aliases[0].target = "pool/missing".into();
+        assert!(unknown_target.validate().is_err());
     }
 
     #[test]
