@@ -454,6 +454,23 @@ The editor preserves comments and formatting in untouched TOML sections. A
 section changed through a structured editor may be normalized. Restart the
 Infernaut process after saving; live configuration reload is not implied.
 
+## Safe config changes
+
+Configurations loaded by a running gateway should be changed the same way:
+
+1. Write the new TOML atomically — a temporary sibling file renamed over the
+   configured path — so a concurrent reader never sees a partial file.
+2. Run `config validate <path>` and require exit 0 before restarting the
+   server; a configuration that fails validation will not boot. Use
+   `config doctor <path> --json` for actionable diagnostics.
+3. Restart to load the change; live configuration reload is not implied.
+
+If the server started from a broken live configuration, it falls back to the
+last-known-good configuration, logs loudly, and reports a `config_error` field
+on `GET /health` naming the broken path. The lab keeps serving in the
+meantime; fix the live configuration, validate, and restart. Agents operating
+a deployment should follow the [agent operations contract](../AGENTS.md).
+
 The same checks are available without the TUI:
 
 ```bash

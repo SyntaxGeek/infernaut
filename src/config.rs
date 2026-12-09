@@ -961,6 +961,27 @@ impl Config {
         Ok(config)
     }
 
+    /// Load the live config, falling back to the last-known-good snapshot when
+    /// the live file is unusable. `Some(String)` is the original error chain
+    /// (single line) recorded when the fallback was used.
+    pub fn load_config_with_fallback(
+        live_path: &Path,
+        last_good_path: Option<&Path>,
+    ) -> Result<(Self, Option<String>)> {
+        match Self::load(live_path) {
+            Ok(config) => Ok((config, None)),
+            Err(original) => {
+                if let Some(last_good_path) = last_good_path.filter(|path| path.exists())
+                    && let Ok(config) = Self::load(last_good_path)
+                {
+                    let error = format!("{:#}", original).replace('\n', " ");
+                    return Ok((config, Some(error)));
+                }
+                Err(original)
+            }
+        }
+    }
+
     /// Upgrade recipe schemas without requiring operators to hand-edit a live
     /// configuration. Claude's original classifier slot was actually the Haiku
     /// alias. Hermes' first recipe template predated delegation dispatch. New
@@ -2788,5 +2809,93 @@ mod tests {
         let mut config = base_config();
         config.providers[0].alias = Some("alias".into());
         assert!(config.validate().is_err());
+    }
+
+    const VALID_CONFIG_TOML: &str = r#"
+[[providers]]
+id = "lmstudio"
+base_url = "http://127.0.0.1:1234/v1"
+"#;
+
+    fn temp_config_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "infernaut-lkg-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn valid_live_config_loads_without_fallback() {
+        let dir = temp_config_dir("live-ok");
+        let live = dir.join("infernaut.toml");
+        fs::write(&live, VALID_CONFIG_TOML).unwrap();
+        let (config, error) =
+            Config::load_config_with_fallback(&live, Some(&dir.join("missing.toml")))
+                .expect("valid live config loads");
+        assert!(error.is_none());
+        assert_eq!(config.providers.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_live_config_falls_back_to_last_good() {
+        let dir = temp_config_dir("fallback");
+        let live = dir.join("live.toml");
+        fs::write(&live, "this is not = = toml").unwrap();
+        let good = dir.join("good.toml");
+        fs::write(&good, VALID_CONFIG_TOML).unwrap();
+        let (config, error) =
+            Config::load_config_with_fallback(&live, Some(&good)).expect("fallback boots");
+        let error = error.expect("fallback records the original error");
+        assert!(error.contains("live.toml"), "error chain: {error}");
+        assert!(
+            !error.contains('\n'),
+            "error must stay single-line: {error}"
+        );
+        assert_eq!(config.providers[0].id, "lmstudio");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unresolvable_bad_config_preserves_original_error() {
+        let dir = temp_config_dir("both-bad");
+        let live = dir.join("live.toml");
+        fs::write(&live, "this is not = = toml").unwrap();
+        let good = dir.join("good.toml");
+        fs::write(&good, "also not = = toml either").unwrap();
+        let error =
+            Config::load_config_with_fallback(&live, Some(&good)).expect_err("both invalid fails");
+        let message = format!("{error:#}");
+        assert!(message.contains("live.toml"), "error: {message}");
+        assert!(message.contains("not = = toml"), "error: {message}");
+
+        let missing = dir.join("missing.toml");
+        let error = Config::load_config_with_fallback(&live, Some(&missing))
+            .expect_err("missing snapshot fails");
+        assert!(format!("{error:#}").contains("live.toml"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_snapshot_overwrites_and_produces_valid_toml() {
+        let dir = temp_config_dir("snapshot");
+        let snapshot = dir.join("state").join("config-latest-good.toml");
+        crate::storage::write_atomic(&snapshot, VALID_CONFIG_TOML.as_bytes()).unwrap();
+        let config = Config::load(&snapshot).expect("snapshot is valid TOML");
+        assert_eq!(config.providers[0].id, "lmstudio");
+
+        let replaced = VALID_CONFIG_TOML.replace("lmstudio", "lmstudio2");
+        crate::storage::write_atomic(&snapshot, replaced.as_bytes()).unwrap();
+        let config = Config::load(&snapshot).expect("snapshot still valid after overwrite");
+        assert_eq!(config.providers[0].id, "lmstudio2");
+        assert_eq!(
+            fs::read_dir(dir.join("state")).unwrap().count(),
+            1,
+            "no temp files left behind"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

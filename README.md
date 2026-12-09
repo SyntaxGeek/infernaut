@@ -171,6 +171,15 @@ metadata, and the published catalog contract are documented in
 cron jobs and harness features are covered in
 [Exact model aliases](docs/MODEL_ALIASES.md).
 
+### Safe config changes
+
+Agents editing configuration should follow the
+[agent operations contract](AGENTS.md): write the new TOML atomically (temp
+file plus rename), then `cargo run --release -- config validate infernaut.toml`
+and require exit 0 before restarting. For containers, restart fast with
+`docker restart -t 1 <container>`; a plain `docker restart` honors the
+16-minute graceful drain and is only wanted when draining in-flight requests.
+
 ### Cloud and subscription providers
 
 Provider credentials are named by environment variable rather than stored in

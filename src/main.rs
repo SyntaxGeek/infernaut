@@ -27,7 +27,7 @@ use tokio::{
     sync::{Mutex, RwLock},
     time,
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::plugins::PluginManager;
@@ -169,7 +169,49 @@ async fn async_main(arguments: Vec<String>) -> Result<()> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("INFERNAUT_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("infernaut.toml"));
-    let config = Arc::new(Config::load(&config_path)?);
+    let last_good_path = match storage::state_dir() {
+        Ok(dir) => Some(dir.join("config-latest-good.toml")),
+        Err(error) => {
+            warn!(
+                %error,
+                "gateway state directory unavailable; last-known-good config fallback disabled"
+            );
+            None
+        }
+    };
+    let (config, config_error) =
+        match Config::load_config_with_fallback(&config_path, last_good_path.as_deref()) {
+            Ok(pair) => pair,
+            Err(error) => {
+                return Err(error.context(format!(
+                    "run: infernaut config validate {}",
+                    config_path.display()
+                )));
+            }
+        };
+    if let Some(error) = &config_error {
+        error!(
+            error = %error,
+            config = %config_path.display(),
+            "live configuration failed to load"
+        );
+        error!(
+            "serving last-known-good config at {}; the live config at {} is broken - fix it and restart",
+            last_good_path
+                .as_deref()
+                .expect("fallback implies a snapshot path")
+                .display(),
+            config_path.display()
+        );
+    } else if let Some(last_good) = last_good_path.as_deref() {
+        let snapshot = std::fs::read(&config_path)
+            .map_err(anyhow::Error::new)
+            .and_then(|bytes| storage::write_atomic(last_good, &bytes));
+        if let Err(error) = snapshot {
+            warn!(%error, "failed to snapshot last-known-good config");
+        }
+    }
+    let config = Arc::new(config);
 
     if let Some(environment_name) = &config.server.api_key_env
         && std::env::var(environment_name).map_or(true, |value| value.is_empty())
@@ -244,6 +286,7 @@ async fn async_main(arguments: Vec<String>) -> Result<()> {
     );
     let state = AppState {
         config: config.clone(),
+        config_error,
         catalog,
         client,
         auth,

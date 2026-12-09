@@ -24,6 +24,13 @@ the project intends to use [Semantic Versioning](https://semver.org/).
   `pool_no_eligible_member` behavior; aliases and recipe slots may target
   pools. The configurator's Pools screen manages members, realms, selection,
   TTL, in-flight caps, and context contracts.
+- Last-known-good configuration boot: the gateway snapshots each loaded
+  configuration to the state directory and, when the live file is broken,
+  serves the snapshot instead of boot-looping, logging the failure and
+  exposing it via a `config_error` field on `/health`.
+- Agent operations contract (`AGENTS.md`): validate with
+  `infernaut config validate` before every restart, write configuration
+  atomically, and use a fast 1-second restart.
 - Adaptive routing, context contracts, compression dispatch, and tool-loop
   pinning.
 - Guided configuration TUI and read-only Infernaut Mission Control observer.

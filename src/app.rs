@@ -48,6 +48,9 @@ type ResponseBody = UnsyncBoxBody<Bytes, BoxError>;
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
+    /// Original config error chain when the gateway booted from the
+    /// last-known-good snapshot; absent on a normal boot.
+    pub config_error: Option<String>,
     pub catalog: Arc<RwLock<Catalog>>,
     pub client: reqwest::Client,
     pub auth: AuthManager,
@@ -296,32 +299,43 @@ async fn health_response(state: &AppState) -> Response<ResponseBody> {
         .filter(|provider| !provider.available)
         .map(|provider| provider.id.clone())
         .collect::<Vec<_>>();
+    let health = json!({
+        "status": status,
+        "available_providers": available,
+        "configured_providers": catalog.providers.len(),
+        "models": catalog.models.len(),
+        "named_clients": state.config.clients.iter()
+            .filter(|client| !client.disabled)
+            .count(),
+        "recipes": state.config.recipes.iter()
+            .filter(|recipe| !recipe.disabled)
+            .count(),
+        "provider_models": provider_models,
+        "unavailable_providers": unavailable_providers,
+        "catalog_refreshed_at": catalog.refreshed_at,
+        "plugins": state.plugins.status_map(),
+        "routing": {
+            "mode": state.config.routing.mode,
+            "loaded_model_preference": state.config.routing.loaded_model_preference,
+            "adaptive_routes": state.config.routes.iter()
+                .filter(|route| route.strategy == RouteStrategy::Adaptive)
+                .count(),
+        },
+    });
     json_response(
         StatusCode::OK,
-        &json!({
-            "status": status,
-            "available_providers": available,
-            "configured_providers": catalog.providers.len(),
-            "models": catalog.models.len(),
-            "named_clients": state.config.clients.iter()
-                .filter(|client| !client.disabled)
-                .count(),
-            "recipes": state.config.recipes.iter()
-                .filter(|recipe| !recipe.disabled)
-                .count(),
-            "provider_models": provider_models,
-            "unavailable_providers": unavailable_providers,
-            "catalog_refreshed_at": catalog.refreshed_at,
-            "plugins": state.plugins.status_map(),
-            "routing": {
-                "mode": state.config.routing.mode,
-                "loaded_model_preference": state.config.routing.loaded_model_preference,
-                "adaptive_routes": state.config.routes.iter()
-                    .filter(|route| route.strategy == RouteStrategy::Adaptive)
-                    .count(),
-            },
-        }),
+        &attach_config_error(health, state.config_error.as_deref()),
     )
+}
+
+fn attach_config_error(
+    mut health: serde_json::Value,
+    config_error: Option<&str>,
+) -> serde_json::Value {
+    if let Some(error) = config_error {
+        health["config_error"] = json!(error);
+    }
+    health
 }
 
 const MAX_TRANSCRIPTION_BODY_BYTES: usize = 100 * 1024 * 1024;
@@ -3923,5 +3937,21 @@ mod tests {
             262_253
         );
         assert_eq!(payload["error"]["details"]["context_length"], 262_144);
+    }
+
+    #[test]
+    fn health_json_omits_config_error_unless_booted_from_fallback() {
+        let base = json!({ "status": "ok" });
+        assert!(
+            attach_config_error(base.clone(), None)
+                .get("config_error")
+                .is_none()
+        );
+        let attached =
+            attach_config_error(base, Some("failed to parse configuration at live.toml"));
+        assert_eq!(
+            attached["config_error"],
+            json!("failed to parse configuration at live.toml")
+        );
     }
 }
