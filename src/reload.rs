@@ -4,7 +4,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -179,6 +179,10 @@ pub struct ReloadSupervisor {
     /// Test seam: replaces live catalog discovery so unit tests need no
     /// network. Production always leaves this `None`.
     discover: Option<Arc<dyn Fn(Arc<Config>) -> Catalog + Send + Sync>>,
+    /// Test seam (cfg(test) only): a one-shot simulated rejection for the
+    /// PUT rollback path. Production never sets this.
+    #[cfg(test)]
+    test_reload_error: std::sync::Mutex<Option<String>>,
 }
 
 impl ReloadSupervisor {
@@ -203,6 +207,8 @@ impl ReloadSupervisor {
             no_change: AtomicU64::new(0),
             last_needs_restart: std::sync::Mutex::new(Vec::new()),
             discover: None,
+            #[cfg(test)]
+            test_reload_error: std::sync::Mutex::new(None),
         }
     }
 
@@ -232,9 +238,33 @@ impl ReloadSupervisor {
             .unwrap_or_default()
     }
 
+    /// The live configuration file this supervisor owns. The admin PUT
+    /// endpoint writes exactly this path and takes exactly its editor lock.
+    pub fn live_path(&self) -> &Path {
+        &self.live_path
+    }
+
+    /// Test seam: the next reload pass fails once with this message, so the
+    /// PUT rollback path can be exercised without a real TOCTOU race.
+    #[cfg(test)]
+    pub(crate) fn arm_test_reload_failure(&self, message: &str) {
+        *self.test_reload_error.lock().expect("test seam mutex") = Some(message.to_owned());
+    }
+
     async fn run_reload(&self) -> ReloadOutcome {
         let started = Instant::now();
         let old = self.swap.load();
+
+        // Test seam: a one-shot simulated rejection (see field docs).
+        #[cfg(test)]
+        if let Some(error) = self
+            .test_reload_error
+            .lock()
+            .expect("test seam mutex")
+            .take()
+        {
+            return self.record_failure(started, &old, anyhow::anyhow!(error));
+        }
 
         // Read the live file ONCE; parse, validate, stamp, and snapshot all
         // consume these same bytes, so no second read can mix generations.
@@ -610,6 +640,7 @@ candidates = ["lmstudio/alpha"]
             no_change: AtomicU64::new(0),
             last_needs_restart: std::sync::Mutex::new(Vec::new()),
             discover,
+            test_reload_error: std::sync::Mutex::new(None),
         }
     }
 

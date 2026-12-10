@@ -184,6 +184,36 @@ fast with `docker restart -t 1 <container>`; a plain `docker restart` honors
 the 16-minute graceful drain and is only wanted when draining in-flight
 requests.
 
+### MCP admin server
+
+`infernaut-mcp` is a stdio Model Context Protocol server that exposes gateway
+administration as agent tools — health, config status/get/apply/reload,
+probes, models, metrics, events, and a churn-guarded restart request. It is
+an adapter over the gateway's own HTTP admin API; model serving stays plain
+OpenAI/Anthropic HTTP. Register it with an MCP-capable harness:
+
+```json
+{
+  "mcpServers": {
+    "infernaut": {
+      "command": "infernaut-mcp",
+      "env": {
+        "INFERNAUT_URL": "http://127.0.0.1:4040",
+        "INFERNAUT_MCP_KEY": "…server key…"
+      }
+    }
+  }
+}
+```
+
+`--profile client` limits the tool set to read-only inference-side reads
+(health, models) for named client keys; the default `server` profile adds the
+admin tools and requires the server key. `config_apply` validates with the
+boot checks before touching disk, writes atomically, keeps a timestamped
+backup sibling, reloads live, and returns `needs_restart` — so restarts only
+happen when a cold field actually changed. `restart_request` refuses without
+a reason, without cold changes, and inside the restart throttle window.
+
 ### Cloud and subscription providers
 
 Provider credentials are named by environment variable rather than stored in

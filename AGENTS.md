@@ -3,6 +3,16 @@
 Rules for coding agents editing and redeploying an Infernaut configuration.
 The gateway serves a shared lab; a bad restart takes it down for everyone.
 
+## Prefer the MCP admin tools
+
+- If the harness exposes the `infernaut` MCP server, use its tools instead of
+  hand-rolled shell steps: `config_apply` (validate → atomic write → backup →
+  live reload, one transaction), `config_status`/`health` (generation,
+  `boot_id`, `uptime_seconds`), `restart_request` (reason required; refuses
+  when nothing cold changed and inside the throttle window), probes/metrics/
+  events reads. The rules below are what those tools enforce server-side.
+- Without MCP, follow the shell contract below.
+
 ## Edit atomically
 
 - Write the new TOML to a temporary sibling file, then rename it over

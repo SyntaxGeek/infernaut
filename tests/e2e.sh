@@ -545,4 +545,79 @@ outcome=$(curl --silent --fail --request POST \
 status=$(curl --silent --fail \
   http://127.0.0.1:14040/infernaut/v1/config/status "${reload_auth[@]}")
 [[ "$(jq -r '.config_error' <<<"$status")" == "null" ]]
+
+# Admin primitives: PUT /config validates before writing, backs up, reloads,
+# and refuses broken edits without touching the live file; GET /config
+# round-trips it; restart refuses churn (empty reason, unnecessary, uptime
+# floor). Refusal paths only - an accepted restart would SIGTERM this test
+# gateway and fight the trap teardown.
+status=$(curl --silent --fail \
+  http://127.0.0.1:14040/infernaut/v1/config/status "${reload_auth[@]}")
+boot_id=$(jq -r '.boot_id' <<<"$status")
+[[ "$boot_id" =~ ^[0-9a-f]{12}$ ]]
+[[ "$(jq -r '.uptime_seconds' <<<"$status")" -ge 0 ]]
+[[ "$(curl --silent --fail http://127.0.0.1:14040/health | jq -r '.boot_id')" == "$boot_id" ]]
+
+curl --silent --fail \
+  http://127.0.0.1:14040/infernaut/v1/config "${reload_auth[@]}" \
+  --output target/e2e-config-get.toml
+diff -q target/e2e-config-get.toml target/e2e-live.toml
+
+# Comment-only edit: hot, so needs_restart stays empty for the restart checks.
+cp tests/e2e.toml target/e2e-put.toml
+printf '\n# e2e PUT admin variant\n' >>target/e2e-put.toml
+gen_before=$(jq -r '.generation' <<<"$status")
+put_out=$(curl --silent --fail --request PUT \
+  http://127.0.0.1:14040/infernaut/v1/config "${reload_auth[@]}" \
+  --data-binary @target/e2e-put.toml)
+[[ "$(jq -r '.applied' <<<"$put_out")" == "true" ]]
+[[ "$(jq -r '.generation' <<<"$put_out")" == "$((gen_before + 1))" ]]
+[[ "$(jq -r '.live.config_sha256' <<<"$put_out")" == "$(jq -r '.live.written_sha256' <<<"$put_out")" ]]
+diff -q target/e2e-live.toml target/e2e-put.toml
+backup=$(jq -r '.backup' <<<"$put_out")
+[[ -f "$backup" ]]
+diff -q "$backup" tests/e2e.toml
+
+# Restore the original bytes so the live file matches the repo config again.
+put_out=$(curl --silent --fail --request PUT \
+  http://127.0.0.1:14040/infernaut/v1/config "${reload_auth[@]}" \
+  --data-binary @tests/e2e.toml)
+[[ "$(jq -r '.applied' <<<"$put_out")" == "true" ]]
+diff -q target/e2e-live.toml tests/e2e.toml
+
+# Broken edit: refused before any write; the previous generation keeps
+# serving and the live file is untouched.
+gen_before=$(curl --silent --fail \
+  http://127.0.0.1:14040/infernaut/v1/config/status "${reload_auth[@]}" \
+  | jq -r '.generation')
+code=$(curl --silent --output target/e2e-put-broken.json --write-out '%{http_code}' \
+  --request PUT http://127.0.0.1:14040/infernaut/v1/config "${reload_auth[@]}" \
+  --data-binary 'this = = = broken')
+[[ "$code" == "422" ]]
+[[ "$(jq -r '.error' <<<"$(cat target/e2e-put-broken.json)")" == "config_validation_failed" ]]
+[[ -n "$(jq -r '.message' <<<"$(cat target/e2e-put-broken.json)")" ]]
+[[ "$(curl --silent --fail \
+  http://127.0.0.1:14040/infernaut/v1/config/status "${reload_auth[@]}" \
+  | jq -r '.generation')" == "$gen_before" ]]
+diff -q target/e2e-live.toml tests/e2e.toml
+[[ "$(curl --silent http://127.0.0.1:14040/health | jq -r '.status')" == "ok" ]]
+[[ -z "$(curl --silent http://127.0.0.1:14040/health | jq -r '.config_error // empty')" ]]
+
+code=$(curl --silent --output target/e2e-restart-empty.json --write-out '%{http_code}' \
+  --request POST http://127.0.0.1:14040/infernaut/v1/restart "${reload_auth[@]}" \
+  -H 'Content-Type: application/json' --data '{"reason":"   "}')
+[[ "$code" == "400" ]]
+[[ "$(jq -r '.error.code' <<<"$(cat target/e2e-restart-empty.json)")" == "restart_reason_required" ]]
+
+code=$(curl --silent --output target/e2e-restart-unnecessary.json --write-out '%{http_code}' \
+  --request POST http://127.0.0.1:14040/infernaut/v1/restart "${reload_auth[@]}" \
+  -H 'Content-Type: application/json' \
+  --data '{"reason":"e2e churn guard test"}')
+[[ "$code" == "409" ]]
+[[ "$(jq -r '.error.code' <<<"$(cat target/e2e-restart-unnecessary.json)")" == "restart_unnecessary" ]]
+
+probes=$(curl --silent --fail \
+  http://127.0.0.1:14040/infernaut/v1/probes "${reload_auth[@]}")
+[[ "$(jq -r 'length >= 1' <<<"$probes")" == "true" ]]
+[[ "$(jq -r '.[0].id' <<<"$probes")" == "$preempt_id" ]]
 echo "Infernaut end-to-end test passed"

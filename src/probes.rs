@@ -368,6 +368,26 @@ impl ProbeManager {
             .ok_or_else(|| ProbeError::NotFound(id.to_owned()))
     }
 
+    /// Bounded newest-first snapshot for `GET /infernaut/v1/probes`: the
+    /// same `ProbeJob` serialization the per-job GET returns, capped at 50.
+    pub async fn list(&self) -> Vec<ProbeJob> {
+        const LIST_CAP: usize = 50;
+        let mut jobs: Vec<ProbeJob> = self.jobs.read().await.values().cloned().collect();
+        // id = "probe-{unix_seconds}-{sequence}"; the sequence breaks
+        // created_at ties within the same second.
+        jobs.sort_by_key(|job| {
+            let sequence = job
+                .id
+                .rsplit_once('-')
+                .and_then(|(_, suffix)| suffix.parse::<u64>().ok())
+                .unwrap_or(0);
+            (job.created_at, sequence)
+        });
+        jobs.reverse();
+        jobs.truncate(LIST_CAP);
+        jobs
+    }
+
     pub async fn cancel(&self, id: &str) -> Result<ProbeJob, ProbeError> {
         let control = self
             .controls
@@ -858,5 +878,68 @@ mod tests {
     fn structured_probe_validates_returned_content() {
         let body = br#"{"choices":[{"message":{"content":"{\"ok\":true}"}}]}"#;
         assert!(evaluate_probe("structured_output", "application/json", body).0);
+    }
+
+    fn test_job(id: &str, created_at: u64) -> ProbeJob {
+        ProbeJob {
+            id: id.to_owned(),
+            model: "mock/alpha".to_owned(),
+            fingerprint: format!("fp-{id}"),
+            allow_cold_start: false,
+            status: ProbeJobStatus::Completed,
+            created_at,
+            started_at: Some(created_at),
+            completed_at: Some(created_at),
+            plan: ProbePlan {
+                requested_model: "mock/alpha".to_owned(),
+                resolved_model: "mock/alpha".to_owned(),
+                fingerprint: format!("fp-{id}"),
+                provider: "mock".to_owned(),
+                realm: "local".to_owned(),
+                loaded: Some(true),
+                would_cold_start: false,
+                tests: Vec::new(),
+                max_output_tokens_per_test: 0,
+                timeout_seconds_per_operation: 0,
+                estimated_max_requests: 0,
+                cached_evidence: false,
+                runtime_state_may_change: false,
+            },
+            results: Vec::new(),
+            error: None,
+            cached: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_list_is_newest_first_and_capped() {
+        let config: ConfigSwap = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::reload::AppliedConfig {
+                config: Arc::new(toml::from_str("").unwrap()),
+                error: None,
+                stamp: crate::reload::stamp_from_bytes(
+                    std::path::PathBuf::from("infernaut.toml"),
+                    b"",
+                    crate::reload::ApplySource::Boot,
+                ),
+                generation: 1,
+            },
+        ));
+        let manager = ProbeManager::new(
+            config,
+            Arc::new(RwLock::new(Catalog::default())),
+            reqwest::Client::new(),
+            ResourceCoordinator::new(),
+        );
+        for index in 0..55_u64 {
+            manager
+                .store_job(test_job(&format!("probe-1-{index}"), index))
+                .await
+                .unwrap();
+        }
+        let jobs = manager.list().await;
+        assert_eq!(jobs.len(), 50, "capped at 50");
+        assert_eq!(jobs[0].id, "probe-1-54", "newest first");
+        assert_eq!(jobs[49].id, "probe-1-5", "oldest kept");
     }
 }

@@ -18,7 +18,12 @@ mod routing;
 mod storage;
 mod telemetry;
 
-use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU64},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -321,6 +326,10 @@ async fn async_main(arguments: Vec<String>) -> Result<()> {
         routing: RoutingEngine::default(),
         pools: PoolBalancer::new(),
         telemetry: telemetry::TelemetryHub::default(),
+        boot_id: app::new_boot_id(),
+        boot_at: Instant::now(),
+        last_restart_unix: Arc::new(AtomicU64::new(0)),
+        restart_executor: None,
     };
     spawn_catalog_refresh(
         state.config.clone(),

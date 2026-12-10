@@ -2,13 +2,14 @@ use std::{
     convert::Infallible,
     error::Error,
     net::SocketAddr,
+    path::Path,
     pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -38,8 +39,9 @@ use crate::{
     metrics::Metrics,
     plugins::{EventContext, PluginManager},
     probes::{ProbeError, ProbeManager, ProbeRequest, ResourceCoordinator},
-    reload::{ConfigSwap, ReloadSupervisor},
+    reload::{ConfigSwap, MAX_CONFIG_BYTES, ReloadBusy, ReloadSupervisor, now_unix, sha256_hex},
     routing::{PoolBalancer, RoutingEngine},
+    storage,
     telemetry::{ClientIdentity, RequestTelemetry, TelemetryHub, TelemetryStage},
 };
 
@@ -65,6 +67,24 @@ pub struct AppState {
     pub routing: RoutingEngine,
     pub pools: PoolBalancer,
     pub telemetry: TelemetryHub,
+    /// Process boot identity: random 12-hex, generated once per process and
+    /// stable across reloads. Lets an agent verify a post-restart process.
+    pub boot_id: String,
+    pub boot_at: Instant,
+    /// Unix seconds of the last accepted restart request (0 = none);
+    /// process lifetime, shared across the per-connection AppState clones.
+    pub last_restart_unix: Arc<AtomicU64>,
+    /// Test seam: replaces the self-SIGTERM executor so unit tests never
+    /// fire a real signal. Production always leaves this `None`.
+    pub restart_executor: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Random 12-hex boot id, generated once per process.
+pub fn new_boot_id() -> String {
+    rand::random::<[u8; 6]>()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -282,20 +302,22 @@ async fn handle_inner(
                     }
                 }
             }
+            (Method::PUT, "/infernaut/v1/config") => match collect_config_body(request).await {
+                Ok(bytes) => apply_config_bytes(&state, bytes).await,
+                Err(response) => *response,
+            },
+            (Method::GET, "/infernaut/v1/config") => config_get_response(&state),
+            (Method::POST, "/infernaut/v1/restart") => {
+                match parse_json::<RestartRequest>(request).await {
+                    Ok(body) => restart_request(&state, &body.reason, body.force).await,
+                    Err(response) => *response,
+                }
+            }
+            (Method::GET, "/infernaut/v1/probes") => {
+                json_response(StatusCode::OK, &state.probes.list().await)
+            }
             (Method::GET, "/infernaut/v1/config/status") => {
-                let applied = state.config.load();
-                json_response(
-                    StatusCode::OK,
-                    &json!({
-                        "generation": applied.generation,
-                        "sha256": applied.stamp.sha256,
-                        "source": applied.stamp.source,
-                        "applied_at": applied.stamp.applied_at_unix,
-                        "mtime": applied.stamp.mtime_unix,
-                        "config_error": applied.error,
-                        "needs_restart_last": state.reload.last_needs_restart(),
-                    }),
-                )
+                json_response(StatusCode::OK, &config_status_json(&state))
             }
             (Method::POST, "/v1/chat/completions")
             | (Method::POST, "/v1/responses")
@@ -371,6 +393,8 @@ async fn health_response(state: &AppState) -> Response<ResponseBody> {
                 .filter(|route| route.strategy == RouteStrategy::Adaptive)
                 .count(),
         },
+        "boot_id": state.boot_id,
+        "uptime_seconds": state.boot_at.elapsed().as_secs(),
     });
     json_response(
         StatusCode::OK,
@@ -386,6 +410,350 @@ fn attach_config_error(
         health["config_error"] = json!(error);
     }
     health
+}
+
+/// Collect a PUT /infernaut/v1/config body, capped at the reload limit.
+/// Oversize is refused before any parse or disk write.
+async fn collect_config_body<B>(request: Request<B>) -> Result<Vec<u8>, Box<Response<ResponseBody>>>
+where
+    B: hyper::body::Body + Unpin,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let collected = Limited::new(request.into_body(), MAX_CONFIG_BYTES)
+        .collect()
+        .await
+        .map_err(|error| {
+            if error.is::<http_body_util::LengthLimitError>() {
+                Box::new(json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &json!({
+                        "error": "config_too_large",
+                        "limit_bytes": MAX_CONFIG_BYTES,
+                    }),
+                ))
+            } else {
+                Box::new(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "request_body_error",
+                    &format!("Unable to read configuration request body: {error}"),
+                    json!({}),
+                ))
+            }
+        })?;
+    Ok(collected.to_bytes().to_vec())
+}
+
+/// PUT /infernaut/v1/config transaction on collected bytes: validate before
+/// any disk write, take the editor lock, back up the previous file, write
+/// atomically, then reload through the same supervisor SIGHUP uses. If the
+/// written bytes are rejected at apply time, restore the previous bytes
+/// byte-for-byte and re-reload so disk and serving generation agree again.
+async fn apply_config_bytes(state: &AppState, bytes: Vec<u8>) -> Response<ResponseBody> {
+    let live_path = state.reload.live_path();
+
+    // Validate BEFORE any disk write — the exact boot/reload chain, so a
+    // body that passes here cannot diverge from boot. On failure the file is
+    // untouched and no backup exists.
+    if let Err(error) = Config::parse_bytes(&bytes, live_path)
+        .and_then(|config| config.validate_environment_keys().map(|()| config))
+    {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!({
+                "error": "config_validation_failed",
+                "message": format!("{error:#}").replace('\n', " "),
+            }),
+        );
+    }
+
+    // The same lock ConfigEditor::save takes; serializes with the TUI editor.
+    let _lock = match storage::lock(&live_path.with_extension("toml.lock")) {
+        Ok(lock) => lock,
+        Err(error) => {
+            return json_response(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": "config_busy",
+                    "message": format!("{error:#}"),
+                }),
+            );
+        }
+    };
+
+    // Previous bytes: the backup source and the rollback target.
+    let previous = match std::fs::read(live_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "config_read_failed",
+                &format!("Unable to read the live configuration before writing: {error}"),
+                json!({}),
+            );
+        }
+    };
+
+    // Backup sibling, per the ConfigEditor::save convention.
+    let timestamp = format!("{}-{:032x}", now_unix(), rand::random::<u128>());
+    let file_name = live_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("infernaut.toml");
+    let backup = live_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("{file_name}.bak-{timestamp}"));
+    if let Err(error) = std::fs::copy(live_path, &backup) {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "config_backup_failed",
+            &format!("Unable to create backup {}: {error}", backup.display()),
+            json!({}),
+        );
+    }
+
+    // Atomic write; the request bytes are authoritative verbatim.
+    if let Err(error) = storage::write_atomic(live_path, &bytes) {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "config_write_failed",
+            &format!("Unable to write {}: {error}", live_path.display()),
+            json!({}),
+        );
+    }
+
+    match state.reload.try_reload().await {
+        Err(ReloadBusy) => json_response(
+            StatusCode::CONFLICT,
+            &json!({
+                "error": "reload_in_progress",
+                "message": "A reload is already in progress; the new bytes are on disk and the in-flight or next reload will apply them. Poll GET /infernaut/v1/config/status for the live generation and sha256.",
+            }),
+        ),
+        Ok(outcome) => match outcome.error {
+            Some(error) => {
+                // The bytes just validated were rejected at apply time: only
+                // reachable via an external edit between our write and the
+                // reload's read (TOCTOU). Restore the previous bytes and
+                // re-reload; leaving rejected bytes on disk would ambush the
+                // next boot with an invisible last-known-good fallback.
+                let restored = restore_previous_config(live_path, &previous);
+                let _ = state.reload.try_reload().await;
+                json_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    &json!({
+                        "error": "config_validation_failed",
+                        "message": error,
+                        "written_sha256": sha256_hex(&bytes),
+                        "restored": restored,
+                        "live_sha256": sha256_hex(&previous),
+                    }),
+                )
+            }
+            None => {
+                // TOCTOU window: an external edit between our write and the
+                // reload's read shows up as written_sha256 != config_sha256
+                // (the reload reads the file once, so what it applied is
+                // exactly what was on disk at read time). Report the
+                // mismatch; do not fight it — any confirmation re-read can
+                // itself be followed by another edit.
+                let mut body = serde_json::to_value(&outcome)
+                    .expect("ReloadOutcome is plain serializable data");
+                body["backup"] = json!(backup.display().to_string());
+                body["live"] = json!({
+                    "config_generation": outcome.generation,
+                    "config_sha256": outcome.sha256,
+                    "written_sha256": sha256_hex(&bytes),
+                });
+                json_response(StatusCode::OK, &body)
+            }
+        },
+    }
+}
+
+/// Rollback: byte-for-byte restore of the pre-write file. Best-effort; the
+/// response reports whether it landed.
+fn restore_previous_config(live_path: &Path, previous: &[u8]) -> bool {
+    storage::write_atomic(live_path, previous).is_ok()
+}
+
+/// GET /infernaut/v1/config: the raw live TOML bytes, verbatim.
+fn config_get_response(state: &AppState) -> Response<ResponseBody> {
+    match std::fs::read(state.reload.live_path()) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(full_body(bytes))
+            .expect("valid config response"),
+        Err(error) => api_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "config_not_found",
+            &format!("The live configuration is unreadable: {error}"),
+            json!({}),
+        ),
+    }
+}
+
+/// GET /infernaut/v1/config/status payload, shared with the tests.
+fn config_status_json(state: &AppState) -> Value {
+    let applied = state.config.load();
+    json!({
+        "generation": applied.generation,
+        "sha256": applied.stamp.sha256,
+        "source": applied.stamp.source,
+        "applied_at": applied.stamp.applied_at_unix,
+        "mtime": applied.stamp.mtime_unix,
+        "config_error": applied.error,
+        "needs_restart_last": state.reload.last_needs_restart(),
+        "boot_id": state.boot_id,
+        "uptime_seconds": state.boot_at.elapsed().as_secs(),
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct RestartRequest {
+    reason: String,
+    #[serde(default)]
+    force: bool,
+}
+
+/// Uptime floor (seconds) before a restart is accepted, and the minimum gap
+/// between accepted restarts. Prevents API-looping a container that boots
+/// into last-known-good fallback on a broken config.
+const RESTART_UPTIME_FLOOR_SECS: u64 = 120;
+
+#[derive(Debug)]
+struct RestartRefusal {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+/// Refusal matrix, cheapest and most specific first: a pointless restart is
+/// refused with its actionable message regardless of timing; the throttles
+/// only guard requests that would otherwise be accepted. Pure so the matrix
+/// is testable without a live process.
+fn evaluate_restart(
+    reason: &str,
+    force: bool,
+    needs_restart_empty: bool,
+    uptime_seconds: u64,
+    last_restart_unix: u64,
+    now: u64,
+) -> Result<(), RestartRefusal> {
+    if reason.is_empty() {
+        return Err(RestartRefusal {
+            status: StatusCode::BAD_REQUEST,
+            code: "restart_reason_required",
+            message: "A restart requires a non-empty reason explaining why it is needed."
+                .to_owned(),
+        });
+    }
+    if needs_restart_empty && !force {
+        return Err(RestartRefusal {
+            status: StatusCode::CONFLICT,
+            code: "restart_unnecessary",
+            message: "No cold configuration fields changed since the last reload - reload already covers hot fields, so a restart would add nothing. Pass force=true to restart anyway.".to_owned(),
+        });
+    }
+    if uptime_seconds < RESTART_UPTIME_FLOOR_SECS {
+        return Err(RestartRefusal {
+            status: StatusCode::CONFLICT,
+            code: "restart_throttled",
+            message: format!(
+                "Restart refused: this process is only {uptime_seconds}s into its lifetime; the uptime floor is {RESTART_UPTIME_FLOOR_SECS}s. A container that boots into fallback needs diagnosis, not a restart loop."
+            ),
+        });
+    }
+    if last_restart_unix > 0 && now < last_restart_unix + RESTART_UPTIME_FLOOR_SECS {
+        return Err(RestartRefusal {
+            status: StatusCode::CONFLICT,
+            code: "restart_throttled",
+            message: format!(
+                "Restart refused: a restart was already serviced {}s ago; the floor is {RESTART_UPTIME_FLOOR_SECS}s.",
+                now - last_restart_unix
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// POST /infernaut/v1/restart: churn-guarded self-SIGTERM. Respond 202
+/// first, then spawn the kill task; the graceful drain in main.rs does the
+/// rest and the container's restart policy relaunches. The gateway never
+/// shells to docker.
+async fn restart_request(state: &AppState, reason: &str, force: bool) -> Response<ResponseBody> {
+    let applied = state.config.load();
+    let uptime_seconds = state.boot_at.elapsed().as_secs();
+    let now = now_unix();
+    let refusal = evaluate_restart(
+        reason.trim(),
+        force,
+        state.reload.last_needs_restart().is_empty(),
+        uptime_seconds,
+        state.last_restart_unix.load(Ordering::Acquire),
+        now,
+    );
+    if let Err(refusal) = refusal {
+        warn!(
+            code = refusal.code,
+            endpoint = "/infernaut/v1/restart",
+            boot_id = %state.boot_id,
+            "restart request refused"
+        );
+        return api_error(
+            refusal.status,
+            "invalid_request_error",
+            refusal.code,
+            &refusal.message,
+            json!({}),
+        );
+    }
+    info!(
+        reason = %reason,
+        boot_id = %state.boot_id,
+        generation = applied.generation,
+        pid = std::process::id(),
+        uptime_seconds,
+        "restart requested via admin endpoint; sending SIGTERM"
+    );
+    state.last_restart_unix.store(now, Ordering::Release);
+    spawn_restart_executor(state.restart_executor.clone());
+    json_response(
+        StatusCode::ACCEPTED,
+        &json!({
+            "restarting": true,
+            "boot_id": state.boot_id,
+            "uptime_seconds": uptime_seconds,
+        }),
+    )
+}
+
+/// Respond-first kill task: the 150ms delay lets the 202 flush before the
+/// process signals itself. Tests inject a recorder so a real SIGTERM never
+/// fires inside the test harness.
+fn spawn_restart_executor(executor: Option<Arc<dyn Fn() + Send + Sync>>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        match executor {
+            Some(executor) => executor(),
+            None => {
+                // Zero-new-dep self-SIGTERM: std cannot send signals and
+                // neither nix nor libc is a direct dependency, so shell out
+                // to kill(1) on our own pid.
+                let _ = tokio::process::Command::new("kill")
+                    .arg("-TERM")
+                    .arg(std::process::id().to_string())
+                    .status()
+                    .await;
+            }
+        }
+    });
 }
 
 const MAX_TRANSCRIPTION_BODY_BYTES: usize = 100 * 1024 * 1024;
@@ -3618,6 +3986,7 @@ fn full_body(body: impl Into<Bytes>) -> ResponseBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[tokio::test]
     async fn chunked_bodies_are_limited_before_collection() {
@@ -4048,6 +4417,10 @@ mod tests {
             routing: RoutingEngine::default(),
             pools: PoolBalancer::new(),
             telemetry: TelemetryHub::default(),
+            boot_id: "test-boot".to_owned(),
+            boot_at: Instant::now(),
+            last_restart_unix: Arc::new(AtomicU64::new(0)),
+            restart_executor: None,
         }
     }
 
@@ -4068,5 +4441,460 @@ mod tests {
             serde_json::from_slice(&fallback.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(fallback_body["config_error"], json!("broken live config"));
+    }
+
+    fn put_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "infernaut-put-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    const PUT_TEST_CONFIG: &str = r#"
+[[providers]]
+id = "mock"
+base_url = "http://127.0.0.1:1/v1"
+"#;
+
+    const PUT_TEST_ROUTE: &str = r#"
+[[routes]]
+id = "hot"
+candidates = ["mock/alpha"]
+"#;
+
+    fn put_test_state(dir: &std::path::Path) -> AppState {
+        let live = dir.join("infernaut.toml");
+        std::fs::write(&live, PUT_TEST_CONFIG).unwrap();
+        let config: ConfigSwap = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::reload::AppliedConfig {
+                config: Arc::new(Config::parse_bytes(PUT_TEST_CONFIG.as_bytes(), &live).unwrap()),
+                error: None,
+                stamp: crate::reload::stamp_from_bytes(
+                    live.clone(),
+                    PUT_TEST_CONFIG.as_bytes(),
+                    crate::reload::ApplySource::Boot,
+                ),
+                generation: 1,
+            },
+        ));
+        let catalog = Arc::new(RwLock::new(Catalog::default()));
+        let client = reqwest::Client::new();
+        let auth = AuthManager::at(dir.join("auth.json"));
+        AppState {
+            config: config.clone(),
+            reload: Arc::new(ReloadSupervisor::new(
+                live,
+                None,
+                config.clone(),
+                catalog.clone(),
+                client.clone(),
+                auth.clone(),
+            )),
+            catalog,
+            client,
+            auth,
+            metrics: Metrics::default(),
+            model_load_lock: Arc::new(Mutex::new(())),
+            resources: ResourceCoordinator::new(),
+            probes: ProbeManager::new(
+                config,
+                Arc::new(RwLock::new(Catalog::default())),
+                reqwest::Client::new(),
+                ResourceCoordinator::new(),
+            ),
+            plugins: PluginManager::start(&[]).unwrap(),
+            routing: RoutingEngine::default(),
+            pools: PoolBalancer::new(),
+            telemetry: TelemetryHub::default(),
+            boot_id: "test-boot".to_owned(),
+            boot_at: Instant::now(),
+            last_restart_unix: Arc::new(AtomicU64::new(0)),
+            restart_executor: None,
+        }
+    }
+
+    async fn response_parts(response: Response<ResponseBody>) -> (StatusCode, Value) {
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        (status, body)
+    }
+
+    fn backup_files(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                entry
+                    .ok()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            })
+            .filter(|name| name.contains(".bak-"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn put_config_valid_bytes_apply_with_backup_and_live_block() {
+        let dir = put_temp_dir("valid");
+        let live = dir.join("infernaut.toml");
+        let state = put_test_state(&dir);
+        let variant = format!("{PUT_TEST_CONFIG}{PUT_TEST_ROUTE}\n");
+
+        let (status, body) =
+            response_parts(apply_config_bytes(&state, variant.as_bytes().to_vec()).await).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["applied"], json!(true));
+        assert_eq!(body["generation"], json!(2));
+        assert_eq!(body["live"]["config_generation"], json!(2));
+        assert_eq!(
+            body["live"]["config_sha256"],
+            body["live"]["written_sha256"]
+        );
+        assert_eq!(
+            body["live"]["written_sha256"],
+            json!(sha256_hex(variant.as_bytes()))
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), variant.as_bytes());
+        let backups = backup_files(&dir);
+        assert_eq!(backups.len(), 1);
+        assert!(body["backup"].as_str().unwrap().ends_with(&backups[0]));
+        assert_eq!(
+            std::fs::read(dir.join(&backups[0])).unwrap(),
+            PUT_TEST_CONFIG.as_bytes()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn put_config_identical_bytes_is_no_change() {
+        let dir = put_temp_dir("nochange");
+        let state = put_test_state(&dir);
+
+        let (status, body) =
+            response_parts(apply_config_bytes(&state, PUT_TEST_CONFIG.as_bytes().to_vec()).await)
+                .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["no_change"], json!(true));
+        assert_eq!(body["generation"], json!(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn put_config_invalid_toml_is_422_without_touching_disk() {
+        let dir = put_temp_dir("invalid");
+        let live = dir.join("infernaut.toml");
+        let state = put_test_state(&dir);
+
+        let (status, body) =
+            response_parts(apply_config_bytes(&state, b"this is not = = toml".to_vec()).await)
+                .await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], json!("config_validation_failed"));
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+        assert_eq!(
+            std::fs::read(&live).unwrap(),
+            PUT_TEST_CONFIG.as_bytes(),
+            "file untouched"
+        );
+        assert!(backup_files(&dir).is_empty(), "no backup created");
+        let applied = state.config.load();
+        assert_eq!(applied.generation, 1);
+        assert!(applied.error.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn put_config_missing_env_key_is_422_naming_the_variable() {
+        let dir = put_temp_dir("envkey");
+        let live = dir.join("infernaut.toml");
+        let state = put_test_state(&dir);
+        let env_name = format!("INFERNAUT_PUT_TEST_MISSING_{}", rand::random::<u64>());
+        let bytes =
+            format!("{PUT_TEST_CONFIG}[[clients]]\nid = \"cli\"\napi_key_env = \"{env_name}\"\n");
+
+        let (status, body) =
+            response_parts(apply_config_bytes(&state, bytes.as_bytes().to_vec()).await).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], json!("config_validation_failed"));
+        assert!(
+            body["message"].as_str().unwrap().contains(&env_name),
+            "names the env var: {}",
+            body["message"]
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), PUT_TEST_CONFIG.as_bytes());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn put_config_contended_lock_is_409_config_busy() {
+        let dir = put_temp_dir("busy");
+        let live = dir.join("infernaut.toml");
+        let state = put_test_state(&dir);
+        let _held = crate::storage::lock(&live.with_extension("toml.lock")).unwrap();
+
+        let (status, body) = response_parts(
+            apply_config_bytes(
+                &state,
+                format!("{PUT_TEST_CONFIG}{PUT_TEST_ROUTE}\n")
+                    .as_bytes()
+                    .to_vec(),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], json!("config_busy"));
+        assert_eq!(std::fs::read(&live).unwrap(), PUT_TEST_CONFIG.as_bytes());
+        assert!(backup_files(&dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn put_config_oversize_body_is_413_before_anything() {
+        let chunk = Bytes::from(vec![b'#'; MAX_CONFIG_BYTES / 2 + 1]);
+        let frames = futures_util::stream::iter([
+            Ok::<_, Infallible>(Frame::data(chunk.clone())),
+            Ok(Frame::data(chunk.clone())),
+            Ok(Frame::data(chunk)),
+        ]);
+        let request = Request::builder().body(StreamBody::new(frames)).unwrap();
+
+        let response = *collect_config_body(request).await.unwrap_err();
+
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["error"], json!("config_too_large"));
+        assert_eq!(body["limit_bytes"], json!(MAX_CONFIG_BYTES));
+    }
+
+    #[tokio::test]
+    async fn put_config_rolls_back_when_the_written_bytes_are_rejected() {
+        let dir = put_temp_dir("rollback");
+        let live = dir.join("infernaut.toml");
+        let state = put_test_state(&dir);
+        let variant = format!("{PUT_TEST_CONFIG}{PUT_TEST_ROUTE}\n");
+        // The post-write rejection is TOCTOU-only in production; the seam
+        // simulates an external edit between our write and the reload's read.
+        state
+            .reload
+            .arm_test_reload_failure("simulated external edit between write and reload");
+
+        let (status, body) =
+            response_parts(apply_config_bytes(&state, variant.as_bytes().to_vec()).await).await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], json!("config_validation_failed"));
+        assert_eq!(body["restored"], json!(true));
+        assert_eq!(
+            body["message"].as_str().unwrap(),
+            "simulated external edit between write and reload"
+        );
+        assert_eq!(
+            body["written_sha256"],
+            json!(sha256_hex(variant.as_bytes()))
+        );
+        assert_eq!(
+            body["live_sha256"],
+            json!(sha256_hex(PUT_TEST_CONFIG.as_bytes()))
+        );
+        assert_eq!(
+            std::fs::read(&live).unwrap(),
+            PUT_TEST_CONFIG.as_bytes(),
+            "previous bytes restored byte-for-byte"
+        );
+        let applied = state.config.load();
+        assert_eq!(applied.generation, 1, "old serving generation kept");
+        assert!(applied.error.is_none(), "restore-reload cleared the error");
+        drop(applied);
+        assert_eq!(backup_files(&dir).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_previous_config_replaces_the_live_file_byte_for_byte() {
+        let dir = put_temp_dir("restore");
+        let live = dir.join("infernaut.toml");
+        std::fs::write(&live, b"rejected bytes").unwrap();
+        assert!(restore_previous_config(&live, b"previous bytes"));
+        assert_eq!(std::fs::read(&live).unwrap(), b"previous bytes");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn config_get_returns_the_live_bytes_verbatim() {
+        let dir = put_temp_dir("get");
+        let live = dir.join("infernaut.toml");
+        let state = put_test_state(&dir);
+
+        let response = config_get_response(&state);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], PUT_TEST_CONFIG.as_bytes());
+
+        std::fs::remove_file(&live).unwrap();
+        let response = config_get_response(&state);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["error"]["code"], json!("config_not_found"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn boot_id_and_uptime_are_stable_across_reads() {
+        let state = health_test_state(None);
+
+        let first = config_status_json(&state);
+        let second = config_status_json(&state);
+        assert_eq!(first["boot_id"], second["boot_id"]);
+        assert_eq!(first["boot_id"], json!("test-boot"));
+        assert!(first["uptime_seconds"].as_u64().is_some());
+
+        let health = health_response(&state).await;
+        let body: Value =
+            serde_json::from_slice(&health.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["boot_id"], json!("test-boot"));
+        assert!(body["uptime_seconds"].as_u64().is_some());
+        // Existing pinned keys survive the additive fields.
+        assert_eq!(body["status"], json!("degraded"));
+        assert!(body.get("config_error").is_none());
+    }
+
+    #[test]
+    fn boot_ids_are_random_twelve_hex_chars() {
+        let first = new_boot_id();
+        let second = new_boot_id();
+        assert_eq!(first.len(), 12);
+        assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn restart_refusal_matrix() {
+        // Empty (whitespace-only trims to empty in the handler) reason first.
+        let refusal = evaluate_restart("", false, true, 999, 0, 1000).unwrap_err();
+        assert_eq!(refusal.status, StatusCode::BAD_REQUEST);
+        assert_eq!(refusal.code, "restart_reason_required");
+
+        // Pointless restart: no cold fields changed and no force.
+        let refusal = evaluate_restart("why", false, true, 999, 0, 1000).unwrap_err();
+        assert_eq!(refusal.status, StatusCode::CONFLICT);
+        assert_eq!(refusal.code, "restart_unnecessary");
+
+        // Force skips the necessity refusal; the uptime floor still guards.
+        let refusal = evaluate_restart("why", true, true, 0, 0, 1000).unwrap_err();
+        assert_eq!(refusal.code, "restart_throttled");
+
+        // Uptime floor.
+        let refusal = evaluate_restart("why", false, false, RESTART_UPTIME_FLOOR_SECS - 1, 0, 1000)
+            .unwrap_err();
+        assert_eq!(refusal.code, "restart_throttled");
+
+        // Cooldown: a restart was serviced less than the floor ago.
+        let refusal = evaluate_restart(
+            "why",
+            false,
+            false,
+            999,
+            1000 - RESTART_UPTIME_FLOOR_SECS + 1,
+            1000,
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code, "restart_throttled");
+
+        // Boundaries pass: the floor itself, and a restart exactly the floor
+        // ago.
+        assert!(
+            evaluate_restart(
+                "why",
+                false,
+                false,
+                RESTART_UPTIME_FLOOR_SECS,
+                1000 - RESTART_UPTIME_FLOOR_SECS,
+                1000
+            )
+            .is_ok()
+        );
+        assert!(evaluate_restart("why", true, true, 999, 0, 1000).is_ok());
+    }
+
+    #[tokio::test]
+    async fn restart_refusals_never_fire_the_executor() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut state = health_test_state(None);
+        state.restart_executor = Some(Arc::new({
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+
+        // Fresh boot: uptime is seconds old.
+        let (status, body) = response_parts(restart_request(&state, "   ", false).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], json!("invalid_request_error"));
+        assert_eq!(body["error"]["code"], json!("restart_reason_required"));
+
+        // needs_restart is empty on a fresh supervisor: pointless restart.
+        let (status, body) =
+            response_parts(restart_request(&state, "e2e churn guard test", false).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], json!("restart_unnecessary"));
+
+        // Force overrides necessity; the uptime floor still refuses.
+        let (status, body) = response_parts(restart_request(&state, "justified", true).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], json!("restart_throttled"));
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "refusals must never trigger the restart executor"
+        );
+    }
+
+    #[tokio::test]
+    async fn accepted_restart_invokes_the_injected_executor_not_a_signal() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        spawn_restart_executor(Some(Arc::new({
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        for _ in 0..50 {
+            if calls.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
