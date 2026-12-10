@@ -187,8 +187,9 @@ requests.
 ### MCP admin server
 
 `infernaut-mcp` is a stdio Model Context Protocol server that exposes gateway
-administration as agent tools — health, config status/get/apply/reload,
-probes, models, metrics, events, and a churn-guarded restart request. It is
+administration as agent tools — health, config status/get/validate/apply/reload,
+routing explain, probes, models, metrics, events, and a churn-guarded restart
+request. It is
 an adapter over the gateway's own HTTP admin API; model serving stays plain
 OpenAI/Anthropic HTTP. Register it with an MCP-capable harness:
 
@@ -213,6 +214,10 @@ boot checks before touching disk, writes atomically, keeps a timestamped
 backup sibling, reloads live, and returns `needs_restart` — so restarts only
 happen when a cold field actually changed. `restart_request` refuses without
 a reason, without cold changes, and inside the restart throttle window.
+
+`config_validate` dry-runs the boot checks and reports a summary without
+touching disk; `routing_explain` returns the live routing decision for a route
+and prompt — the RCA tool for a misrouted request.
 
 ### Cloud and subscription providers
 

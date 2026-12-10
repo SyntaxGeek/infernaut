@@ -306,6 +306,18 @@ async fn handle_inner(
                 Ok(bytes) => apply_config_bytes(&state, bytes).await,
                 Err(response) => *response,
             },
+            (Method::POST, "/infernaut/v1/config/validate") => {
+                match collect_config_body(request).await {
+                    Ok(bytes) => config_validate_response(&state, bytes),
+                    Err(response) => *response,
+                }
+            }
+            (Method::POST, "/infernaut/v1/routing/explain") => {
+                match parse_json::<RoutingExplainRequest>(request).await {
+                    Ok(body) => routing_explain_response(&state, body).await,
+                    Err(response) => *response,
+                }
+            }
             (Method::GET, "/infernaut/v1/config") => config_get_response(&state),
             (Method::POST, "/infernaut/v1/restart") => {
                 match parse_json::<RestartRequest>(request).await {
@@ -444,6 +456,116 @@ where
     Ok(collected.to_bytes().to_vec())
 }
 
+/// The single validation chain shared by `PUT /infernaut/v1/config`'s
+/// pre-write check and `POST /infernaut/v1/config/validate`: parse the exact
+/// bytes, then run the boot/reload environment-key checks. Extracted so the
+/// dry-run validator and the applied path can never diverge. `path` labels
+/// errors only; this fn reads no file, takes no lock, and writes nothing.
+fn validate_config_bytes(bytes: &[u8], path: &Path) -> anyhow::Result<Config> {
+    Config::parse_bytes(bytes, path)
+        .and_then(|config| config.validate_environment_keys().map(|()| config))
+}
+
+/// POST /infernaut/v1/config/validate: dry-run the PUT pre-write chain on a
+/// raw TOML body and report the same summary `infernaut config validate`
+/// prints. Deliberately side-effect-free - no disk read, no lock, no write,
+/// no reload - so the live file and serving generation are untouched by
+/// design. The response is a judgment, not a transaction.
+fn config_validate_response(state: &AppState, bytes: Vec<u8>) -> Response<ResponseBody> {
+    match validate_config_bytes(&bytes, state.reload.live_path()) {
+        Ok(config) => json_response(
+            StatusCode::OK,
+            &json!({
+                "valid": true,
+                "summary": {
+                    "providers": config.providers.len(),
+                    "routes": config.routes.len(),
+                    "aliases": config.aliases.len(),
+                    "routing_profiles": config.routing.models.len(),
+                    "named_clients": config
+                        .clients
+                        .iter()
+                        .filter(|client| !client.disabled)
+                        .count(),
+                    "recipes": config
+                        .recipes
+                        .iter()
+                        .filter(|recipe| !recipe.disabled)
+                        .count(),
+                    "privacy_mode": crate::config_editor::privacy_mode_name(config.privacy_lock.mode),
+                    "routing_mode": crate::config_editor::routing_mode_name(config.routing.mode),
+                },
+            }),
+        ),
+        Err(error) => json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!({
+                "error": "config_validation_failed",
+                "message": format!("{error:#}").replace('\n', " "),
+            }),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RoutingExplainRequest {
+    route: String,
+    #[serde(default)]
+    prompt: String,
+}
+
+/// POST /infernaut/v1/routing/explain: run the routing engine against the
+/// LIVE applied config and the LIVE catalog - no re-discovery, no provider
+/// inference - and return the decision verbatim. The HTTP twin of
+/// `infernaut routing explain` and the RCA tool: same payload, same engine,
+/// same decision as the CLI.
+async fn routing_explain_response(
+    state: &AppState,
+    body: RoutingExplainRequest,
+) -> Response<ResponseBody> {
+    if body.prompt.trim().is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "prompt_required",
+            "routing explain requires a non-empty prompt.",
+            json!({}),
+        );
+    }
+    let applied = state.config.load();
+    let Some(route) = applied.config.requested_route(&body.route).cloned() else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "route_not_found",
+            &format!("route '{}' is not configured", body.route),
+            json!({}),
+        );
+    };
+    // Identical payload to the CLI's routing explain, so the decision is the
+    // same one `infernaut routing explain` prints for this route and prompt.
+    let payload = json!({
+        "model": route.qualified_id(),
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": body.prompt}]
+    });
+    let catalog = state.catalog.read().await;
+    match state
+        .routing
+        .evaluate(&applied.config, &catalog, &route, &payload, false)
+        .await
+    {
+        Ok(outcome) => json_response(StatusCode::OK, &outcome.decision),
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "routing_evaluation_failed",
+            &format!("Routing evaluation failed: {error}"),
+            json!({}),
+        ),
+    }
+}
+
 /// PUT /infernaut/v1/config transaction on collected bytes: validate before
 /// any disk write, take the editor lock, back up the previous file, write
 /// atomically, then reload through the same supervisor SIGHUP uses. If the
@@ -455,9 +577,7 @@ async fn apply_config_bytes(state: &AppState, bytes: Vec<u8>) -> Response<Respon
     // Validate BEFORE any disk write — the exact boot/reload chain, so a
     // body that passes here cannot diverge from boot. On failure the file is
     // untouched and no backup exists.
-    if let Err(error) = Config::parse_bytes(&bytes, live_path)
-        .and_then(|config| config.validate_environment_keys().map(|()| config))
-    {
+    if let Err(error) = validate_config_bytes(&bytes, live_path) {
         return json_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             &json!({
@@ -624,8 +744,24 @@ struct RestartRequest {
 
 /// Uptime floor (seconds) before a restart is accepted, and the minimum gap
 /// between accepted restarts. Prevents API-looping a container that boots
-/// into last-known-good fallback on a broken config.
-const RESTART_UPTIME_FLOOR_SECS: u64 = 120;
+/// into last-known-good fallback on a broken config. Overridable through
+/// INFERNAUT_RESTART_UPTIME_FLOOR_SECS so the e2e suite can exercise the
+/// accept path on a throwaway gateway; an unparseable value falls back to
+/// the default with a warning.
+fn restart_floor_secs() -> u64 {
+    const DEFAULT_RESTART_UPTIME_FLOOR_SECS: u64 = 120;
+    match std::env::var("INFERNAUT_RESTART_UPTIME_FLOOR_SECS") {
+        Ok(value) => value.trim().parse::<u64>().unwrap_or_else(|error| {
+            warn!(
+                value = %value,
+                error = %error,
+                "ignoring unparseable INFERNAUT_RESTART_UPTIME_FLOOR_SECS; using the default floor"
+            );
+            DEFAULT_RESTART_UPTIME_FLOOR_SECS
+        }),
+        Err(_) => DEFAULT_RESTART_UPTIME_FLOOR_SECS,
+    }
+}
 
 #[derive(Debug)]
 struct RestartRefusal {
@@ -661,21 +797,22 @@ fn evaluate_restart(
             message: "No cold configuration fields changed since the last reload - reload already covers hot fields, so a restart would add nothing. Pass force=true to restart anyway.".to_owned(),
         });
     }
-    if uptime_seconds < RESTART_UPTIME_FLOOR_SECS {
+    let floor = restart_floor_secs();
+    if uptime_seconds < floor {
         return Err(RestartRefusal {
             status: StatusCode::CONFLICT,
             code: "restart_throttled",
             message: format!(
-                "Restart refused: this process is only {uptime_seconds}s into its lifetime; the uptime floor is {RESTART_UPTIME_FLOOR_SECS}s. A container that boots into fallback needs diagnosis, not a restart loop."
+                "Restart refused: this process is only {uptime_seconds}s into its lifetime; the uptime floor is {floor}s. A container that boots into fallback needs diagnosis, not a restart loop."
             ),
         });
     }
-    if last_restart_unix > 0 && now < last_restart_unix + RESTART_UPTIME_FLOOR_SECS {
+    if last_restart_unix > 0 && now < last_restart_unix + floor {
         return Err(RestartRefusal {
             status: StatusCode::CONFLICT,
             code: "restart_throttled",
             message: format!(
-                "Restart refused: a restart was already serviced {}s ago; the floor is {RESTART_UPTIME_FLOOR_SECS}s.",
+                "Restart refused: a restart was already serviced {}s ago; the floor is {floor}s.",
                 now - last_restart_unix
             ),
         });
@@ -4798,6 +4935,7 @@ candidates = ["mock/alpha"]
 
     #[test]
     fn restart_refusal_matrix() {
+        let floor = restart_floor_secs();
         // Empty (whitespace-only trims to empty in the handler) reason first.
         let refusal = evaluate_restart("", false, true, 999, 0, 1000).unwrap_err();
         assert_eq!(refusal.status, StatusCode::BAD_REQUEST);
@@ -4813,35 +4951,17 @@ candidates = ["mock/alpha"]
         assert_eq!(refusal.code, "restart_throttled");
 
         // Uptime floor.
-        let refusal = evaluate_restart("why", false, false, RESTART_UPTIME_FLOOR_SECS - 1, 0, 1000)
-            .unwrap_err();
+        let refusal = evaluate_restart("why", false, false, floor - 1, 0, 1000).unwrap_err();
         assert_eq!(refusal.code, "restart_throttled");
 
         // Cooldown: a restart was serviced less than the floor ago.
-        let refusal = evaluate_restart(
-            "why",
-            false,
-            false,
-            999,
-            1000 - RESTART_UPTIME_FLOOR_SECS + 1,
-            1000,
-        )
-        .unwrap_err();
+        let refusal =
+            evaluate_restart("why", false, false, 999, 1000 - floor + 1, 1000).unwrap_err();
         assert_eq!(refusal.code, "restart_throttled");
 
         // Boundaries pass: the floor itself, and a restart exactly the floor
         // ago.
-        assert!(
-            evaluate_restart(
-                "why",
-                false,
-                false,
-                RESTART_UPTIME_FLOOR_SECS,
-                1000 - RESTART_UPTIME_FLOOR_SECS,
-                1000
-            )
-            .is_ok()
-        );
+        assert!(evaluate_restart("why", false, false, floor, 1000 - floor, 1000).is_ok());
         assert!(evaluate_restart("why", true, true, 999, 0, 1000).is_ok());
     }
 
@@ -4896,5 +5016,202 @@ candidates = ["mock/alpha"]
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn explain_model(id: &str) -> crate::catalog::DiscoveredModel {
+        crate::catalog::DiscoveredModel {
+            id: id.to_owned(),
+            provider: "lab".to_owned(),
+            provider_title: "Lab".to_owned(),
+            upstream_id: id.trim_start_matches("lab/").to_owned(),
+            management_id: None,
+            loaded: Some(true),
+            realm: "local".to_owned(),
+            created: 0,
+            provider_priority: 1,
+            capabilities: json!({}),
+            provider_metadata: json!({}),
+        }
+    }
+
+    /// State carrying an applied config plus an injected catalog, mirroring
+    /// the catalog-injection style of the routing tests. Nothing here is read
+    /// from disk: the explain path is pure over the applied config and the
+    /// injected catalog.
+    fn explain_test_state(config: &str, models: Vec<crate::catalog::DiscoveredModel>) -> AppState {
+        let live =
+            std::env::temp_dir().join(format!("infernaut-explain-{}.toml", rand::random::<u64>()));
+        let config_swap: ConfigSwap = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::reload::AppliedConfig {
+                config: Arc::new(Config::parse_bytes(config.as_bytes(), &live).unwrap()),
+                error: None,
+                stamp: crate::reload::stamp_from_bytes(
+                    live.clone(),
+                    config.as_bytes(),
+                    crate::reload::ApplySource::Boot,
+                ),
+                generation: 1,
+            },
+        ));
+        let catalog = Arc::new(RwLock::new(crate::catalog::Catalog {
+            models,
+            providers: Vec::new(),
+            refreshed_at: 0,
+        }));
+        let client = reqwest::Client::new();
+        let auth = AuthManager::at(live.with_extension("auth.json"));
+        AppState {
+            config: config_swap.clone(),
+            reload: Arc::new(ReloadSupervisor::new(
+                live,
+                None,
+                config_swap.clone(),
+                catalog.clone(),
+                client.clone(),
+                auth.clone(),
+            )),
+            catalog,
+            client,
+            auth,
+            metrics: Metrics::default(),
+            model_load_lock: Arc::new(Mutex::new(())),
+            resources: ResourceCoordinator::new(),
+            probes: ProbeManager::new(
+                config_swap,
+                Arc::new(RwLock::new(crate::catalog::Catalog::default())),
+                reqwest::Client::new(),
+                ResourceCoordinator::new(),
+            ),
+            plugins: PluginManager::start(&[]).unwrap(),
+            routing: RoutingEngine::default(),
+            pools: PoolBalancer::new(),
+            telemetry: TelemetryHub::default(),
+            boot_id: "test-boot".to_owned(),
+            boot_at: Instant::now(),
+            last_restart_unix: Arc::new(AtomicU64::new(0)),
+            restart_executor: None,
+        }
+    }
+
+    const EXPLAIN_TEST_CONFIG: &str = r#"
+[[providers]]
+id = "lab"
+base_url = "http://127.0.0.1:8000/v1"
+
+[[routes]]
+id = "test"
+allowed_realms = ["local"]
+candidates = ["lab/alpha"]
+"#;
+
+    #[tokio::test]
+    async fn config_validate_reports_valid_summary_without_touching_disk() {
+        let dir = put_temp_dir("validate");
+        let live = dir.join("infernaut.toml");
+        let state = put_test_state(&dir);
+        let candidate = format!("{PUT_TEST_CONFIG}{PUT_TEST_ROUTE}\n");
+
+        let (status, body) = response_parts(config_validate_response(
+            &state,
+            candidate.as_bytes().to_vec(),
+        ))
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(true));
+        assert_eq!(body["summary"]["providers"], json!(1));
+        assert_eq!(body["summary"]["routes"], json!(1));
+        assert_eq!(body["summary"]["aliases"], json!(0));
+        assert!(body["summary"]["privacy_mode"].is_string());
+        assert!(body["summary"]["routing_mode"].is_string());
+        // Side-effect-free by design: the live file and backups are untouched.
+        assert_eq!(std::fs::read(&live).unwrap(), PUT_TEST_CONFIG.as_bytes());
+        assert!(backup_files(&dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn config_validate_invalid_toml_is_422_and_side_effect_free() {
+        let dir = put_temp_dir("validate-broken");
+        let live = dir.join("infernaut.toml");
+        let state = put_test_state(&dir);
+
+        let (status, body) = response_parts(config_validate_response(
+            &state,
+            b"this is not = = toml".to_vec(),
+        ))
+        .await;
+
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["error"], json!("config_validation_failed"));
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty())
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), PUT_TEST_CONFIG.as_bytes());
+        assert!(backup_files(&dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn routing_explain_returns_the_decision_for_a_live_route() {
+        let state = explain_test_state(EXPLAIN_TEST_CONFIG, vec![explain_model("lab/alpha")]);
+
+        let (status, body) = response_parts(
+            routing_explain_response(
+                &state,
+                RoutingExplainRequest {
+                    route: "route/test".to_owned(),
+                    prompt: "Architect and implement a new component.".to_owned(),
+                },
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["route"], json!("test"));
+        assert_eq!(body["selected_model"], json!("lab/alpha"));
+    }
+
+    #[tokio::test]
+    async fn routing_explain_unknown_route_is_404() {
+        let state = explain_test_state(EXPLAIN_TEST_CONFIG, vec![explain_model("lab/alpha")]);
+
+        let (status, body) = response_parts(
+            routing_explain_response(
+                &state,
+                RoutingExplainRequest {
+                    route: "route/missing".to_owned(),
+                    prompt: "hello".to_owned(),
+                },
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], json!("route_not_found"));
+    }
+
+    #[tokio::test]
+    async fn routing_explain_empty_prompt_is_400() {
+        let state = explain_test_state(EXPLAIN_TEST_CONFIG, vec![explain_model("lab/alpha")]);
+
+        let (status, body) = response_parts(
+            routing_explain_response(
+                &state,
+                RoutingExplainRequest {
+                    route: "route/test".to_owned(),
+                    prompt: "   ".to_owned(),
+                },
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], json!("prompt_required"));
     }
 }

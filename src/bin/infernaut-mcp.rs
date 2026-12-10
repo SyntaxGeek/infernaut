@@ -96,6 +96,23 @@ fn tool_defs() -> Vec<ToolDef> {
             schema: empty(),
         },
         ToolDef {
+            name: "config_validate",
+            title: "Infernaut Config Validate",
+            description: "Dry-run config validation: parse a full config document with the boot checks and report a summary. Never writes, reloads, or touches disk; an invalid document is reported, not applied.",
+            server_only: true,
+            destructive: false,
+            idempotent: true,
+            timeout: Duration::from_secs(30),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "toml": {"type": "string", "description": "The complete config document to validate."},
+                },
+                "required": ["toml"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolDef {
             name: "config_apply",
             title: "Infernaut Config Apply",
             description: "Validate and atomically apply a full config document, then reload. Validation runs before any write: an invalid document is rejected (HTTP 422) and nothing changes; the pre-write 422 is the validator.",
@@ -217,6 +234,24 @@ fn tool_defs() -> Vec<ToolDef> {
                 "properties": {
                     "limit": {"type": "integer", "description": "How many events to return. Default 20, max 200."},
                 },
+                "additionalProperties": false,
+            }),
+        },
+        ToolDef {
+            name: "routing_explain",
+            title: "Infernaut Routing Explain",
+            description: "Explain routing for one prompt against the live catalog: classify, score, and return the decision the gateway would make for a route, with no provider inference. The RCA tool.",
+            server_only: true,
+            destructive: false,
+            idempotent: true,
+            timeout: Duration::from_secs(60),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "route": {"type": "string", "description": "Route id, e.g. route/private/auto."},
+                    "prompt": {"type": "string", "description": "The prompt to classify and score."},
+                },
+                "required": ["route", "prompt"],
                 "additionalProperties": false,
             }),
         },
@@ -457,6 +492,12 @@ impl Server {
                 json: None,
                 text: Some(text_argument("toml")?),
             },
+            "config_validate" => CallSpec {
+                method: Method::POST,
+                url: format!("{base}/infernaut/v1/config/validate"),
+                json: None,
+                text: Some(text_argument("toml")?),
+            },
             "config_reload" => CallSpec {
                 method: Method::POST,
                 url: format!("{base}/infernaut/v1/config/reload"),
@@ -489,6 +530,15 @@ impl Server {
             },
             "models_list" => get(&base, "/v1/models"),
             "metrics_summary" => get(&base, "/infernaut/v1/metrics"),
+            "routing_explain" => CallSpec {
+                method: Method::POST,
+                url: format!("{base}/infernaut/v1/routing/explain"),
+                json: Some(json!({
+                    "route": text_argument("route")?,
+                    "prompt": text_argument("prompt")?,
+                })),
+                text: None,
+            },
             other => return Err(format!("Unknown tool: {other}")),
         };
         Ok(spec)
@@ -990,12 +1040,13 @@ mod tests {
         let server = fake_server(Profile::Server, Some("k"), vec![]);
         let reply = dispatch(&server, &request(json!(3), "tools/list", Value::Null)).await;
         let tools = reply["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
         assert!(reply["result"].get("nextCursor").is_none());
         let expected = [
             "health",
             "config_status",
             "config_get",
+            "config_validate",
             "config_apply",
             "config_reload",
             "restart_request",
@@ -1005,6 +1056,7 @@ mod tests {
             "models_list",
             "metrics_summary",
             "events_tail",
+            "routing_explain",
         ];
         let names: Vec<&str> = tools
             .iter()
@@ -1147,6 +1199,68 @@ mod tests {
             recorded[0].text.as_deref(),
             Some("[server]\nlisten = \"127.0.0.1:4040\"\n")
         );
+    }
+
+    #[tokio::test]
+    async fn config_validate_sends_raw_toml_body() {
+        let server = fake_server(
+            Profile::Server,
+            Some("k"),
+            vec![(200, r#"{"valid":true,"summary":{}}"#)],
+        );
+        let result = call(
+            &server,
+            "config_validate",
+            json!({"toml": "[server]\nlisten = \"127.0.0.1:4040\"\n"}),
+        )
+        .await;
+        assert_eq!(result["result"]["isError"], false);
+        let Transport::Fake { calls, .. } = &server.transport else {
+            panic!("fake transport");
+        };
+        let recorded = calls.lock().expect("lock");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, Method::POST);
+        assert_eq!(
+            recorded[0].url,
+            "http://gateway.test/infernaut/v1/config/validate"
+        );
+        assert_eq!(
+            recorded[0].text.as_deref(),
+            Some("[server]\nlisten = \"127.0.0.1:4040\"\n")
+        );
+        assert!(recorded[0].json.is_none());
+    }
+
+    #[tokio::test]
+    async fn routing_explain_sends_json_body() {
+        let server = fake_server(
+            Profile::Server,
+            Some("k"),
+            vec![(200, r#"{"selected_model":"mock/org/beta"}"#)],
+        );
+        let result = call(
+            &server,
+            "routing_explain",
+            json!({"route": "route/private/auto", "prompt": "hello"}),
+        )
+        .await;
+        assert_eq!(result["result"]["isError"], false);
+        let Transport::Fake { calls, .. } = &server.transport else {
+            panic!("fake transport");
+        };
+        let recorded = calls.lock().expect("lock");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, Method::POST);
+        assert_eq!(
+            recorded[0].url,
+            "http://gateway.test/infernaut/v1/routing/explain"
+        );
+        assert_eq!(
+            recorded[0].json,
+            Some(json!({"route": "route/private/auto", "prompt": "hello"}))
+        );
+        assert!(recorded[0].text.is_none());
     }
 
     #[test]

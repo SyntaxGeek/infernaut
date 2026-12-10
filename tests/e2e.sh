@@ -16,7 +16,8 @@ INFERNAUT_API_KEY=e2e-secret \
   cargo run --quiet -- target/e2e-live.toml &
 router_pid=$!
 cloud_router_pid=""
-trap 'kill "$router_pid" ${cloud_router_pid:-} "$mock_pid" "$mock2_pid" 2>/dev/null || true' EXIT
+throwaway_pid=""
+trap 'kill "$router_pid" ${cloud_router_pid:-} "$throwaway_pid" "$mock_pid" "$mock2_pid" 2>/dev/null || true' EXIT
 
 for _ in {1..50}; do
   if curl --silent --fail --max-time 1 http://127.0.0.1:14040/health >/dev/null; then
@@ -620,4 +621,118 @@ probes=$(curl --silent --fail \
   http://127.0.0.1:14040/infernaut/v1/probes "${reload_auth[@]}")
 [[ "$(jq -r 'length >= 1' <<<"$probes")" == "true" ]]
 [[ "$(jq -r '.[0].id' <<<"$probes")" == "$preempt_id" ]]
+
+# Config validate: dry-run the PUT pre-write chain. A valid document (the live
+# config) reports valid with a summary; a broken document is 422 and the live
+# file is byte-identical afterwards - validation is side-effect-free.
+validate_out=$(curl --silent --fail --request POST \
+  http://127.0.0.1:14040/infernaut/v1/config/validate "${reload_auth[@]}" \
+  --data-binary @tests/e2e.toml)
+[[ "$(jq -r '.valid' <<<"$validate_out")" == "true" ]]
+[[ "$(jq -r '.summary.providers' <<<"$validate_out")" -ge 1 ]]
+cp target/e2e-live.toml target/e2e-validate-before.toml
+code=$(curl --silent --output target/e2e-validate-broken.json --write-out '%{http_code}' \
+  --request POST http://127.0.0.1:14040/infernaut/v1/config/validate "${reload_auth[@]}" \
+  --data-binary 'this = = = broken')
+[[ "$code" == "422" ]]
+[[ "$(jq -r '.error' <<<"$(cat target/e2e-validate-broken.json)")" == "config_validation_failed" ]]
+cmp target/e2e-live.toml target/e2e-validate-before.toml
+
+# Routing explain: the live gateway reproduces the CLI's routing decision -
+# same payload, same engine, live catalog - so it is the RCA twin of the
+# `infernaut routing explain` assertion made earlier in this script.
+explain_out=$(curl --silent --fail --request POST \
+  http://127.0.0.1:14040/infernaut/v1/routing/explain "${reload_auth[@]}" \
+  -H 'Content-Type: application/json' \
+  --data '{"route":"route/private/auto","prompt":"Architect and implement a new authentication component across the codebase."}')
+[[ "$(jq -r '.selected_model' <<<"$explain_out")" == "mock/org/beta" ]]
+[[ "$(jq -r '.selected_model' <<<"$explain_out")" == "$(jq -r '.selected_model' <<<"$routing_explanation")" ]]
+
+code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --request POST http://127.0.0.1:14040/infernaut/v1/routing/explain "${reload_auth[@]}" \
+  -H 'Content-Type: application/json' \
+  --data '{"route":"route/nope","prompt":"hello"}')
+[[ "$code" == "404" ]]
+
+code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  --request POST http://127.0.0.1:14040/infernaut/v1/routing/explain "${reload_auth[@]}" \
+  -H 'Content-Type: application/json' \
+  --data '{"route":"route/private/auto","prompt":""}')
+[[ "$code" == "400" ]]
+
+# Restart accept path on a THROWAWAY gateway. The cloud gateway is done being
+# tested; stop it so 14041 is free. The production gateway's accept path is
+# never exercised - only this self-terminating copy is, via INFERNAUT_RESTART_
+# UPTIME_FLOOR_SECS=0 and an isolated HOME.
+kill "$cloud_router_pid" 2>/dev/null || true
+wait "$cloud_router_pid" 2>/dev/null || true
+cloud_router_pid=""
+
+throwaway_home=$(mktemp -d)
+sed 's/127.0.0.1:14040/127.0.0.1:14041/' tests/e2e.toml >target/e2e-throwaway.toml
+INFERNAUT_API_KEY=e2e-secret \
+  E2E_HERMES_KEY=hermes-e2e-secret \
+  HOME="$throwaway_home" \
+  INFERNAUT_RESTART_UPTIME_FLOOR_SECS=0 \
+  target/debug/infernaut target/e2e-throwaway.toml &
+throwaway_pid=$!
+for _ in {1..50}; do
+  curl --silent --fail --max-time 1 http://127.0.0.1:14041/health >/dev/null && break
+  sleep 0.2
+done
+curl --silent --fail http://127.0.0.1:14041/health >/dev/null
+
+restart_accept=$(curl --silent --write-out $'\n%{http_code}' \
+  --request POST http://127.0.0.1:14041/infernaut/v1/restart \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"reason":"e2e accept path","force":true}')
+restart_accept_status="${restart_accept##*$'\n'}"
+restart_accept_body="${restart_accept%$'\n'*}"
+[[ "$restart_accept_status" == "202" ]]
+[[ "$(jq -r '.restarting' <<<"$restart_accept_body")" == "true" ]]
+
+# The gateway SIGTERMs itself after the 202 flush; assert it exits within 15s
+# (the graceful drain path). A zombie or a gone pid counts as exited.
+exited=0
+for _ in {1..75}; do
+  if [[ ! -r /proc/"$throwaway_pid"/status ]]; then
+    exited=1
+    break
+  fi
+  state=$(sed -n 's/^State:[[:space:]]*\([A-Z]\+\).*/\1/p' /proc/"$throwaway_pid"/status 2>/dev/null || true)
+  if [[ "$state" == "Z" ]]; then
+    exited=1
+    break
+  fi
+  sleep 0.2
+done
+[[ "$exited" == "1" ]]
+wait "$throwaway_pid" 2>/dev/null || true
+
+# MCP stdio session against the test gateway: the new config_validate and
+# routing_explain tools, plus events_tail and the restart guard, over real
+# newline-delimited JSON-RPC.
+mcp_toml=$(<tests/e2e.toml)
+{
+  printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}' \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  jq -cn --arg toml "$mcp_toml" \
+    '{jsonrpc:"2.0",id:3,method:"tools/call",params:{name:"config_validate",arguments:{toml:$toml}}}'
+  jq -cn '{jsonrpc:"2.0",id:4,method:"tools/call",params:{name:"routing_explain",arguments:{route:"route/private/auto",prompt:"Architect and implement a new authentication component across the codebase."}}}'
+  jq -cn '{jsonrpc:"2.0",id:5,method:"tools/call",params:{name:"events_tail",arguments:{limit:5}}}'
+  jq -cn '{jsonrpc:"2.0",id:6,method:"tools/call",params:{name:"restart_request",arguments:{reason:""}}}'
+} | target/debug/infernaut-mcp --profile server --key e2e-secret --url http://127.0.0.1:14040 \
+  >target/e2e-mcp-out.jsonl
+
+[[ "$(jq -r 'select(.id == 2) | .result.tools | length' <target/e2e-mcp-out.jsonl)" == "14" ]]
+[[ "$(jq -r 'select(.id == 3) | .result.isError' <target/e2e-mcp-out.jsonl)" == "false" ]]
+[[ "$(jq -r 'select(.id == 4) | .result.isError' <target/e2e-mcp-out.jsonl)" == "false" ]]
+[[ "$(jq -r 'select(.id == 4) | .result.content[0].text' <target/e2e-mcp-out.jsonl)" == *"mock/org/beta"* ]]
+[[ "$(jq -r 'select(.id == 5) | .result.isError' <target/e2e-mcp-out.jsonl)" == "false" ]]
+[[ -n "$(jq -r 'select(.id == 5) | .result.content[0].text' <target/e2e-mcp-out.jsonl)" ]]
+[[ "$(jq -r 'select(.id == 6) | .result.isError' <target/e2e-mcp-out.jsonl)" == "true" ]]
+[[ "$(jq -r 'select(.id == 6) | .result.content[0].text' <target/e2e-mcp-out.jsonl)" == *"restart_reason_required"* ]]
 echo "Infernaut end-to-end test passed"

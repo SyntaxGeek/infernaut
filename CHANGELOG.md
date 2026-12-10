@@ -25,12 +25,17 @@ the project intends to use [Semantic Versioning](https://semver.org/).
 - MCP admin server `infernaut-mcp`: stdio Model Context Protocol tools for
   gateway operations — `config_apply` (validate before write, atomic write,
   timestamped backup, live reload, `needs_restart` in one transaction),
-  config get/status/reload, probes list/status/run, models, metrics, events,
-  and a reason-required, churn-guarded `restart_request`. Server side:
-  `PUT`/`GET /infernaut/v1/config`, `GET /infernaut/v1/probes`,
-  `POST /infernaut/v1/restart`, plus `boot_id` and `uptime_seconds` on
-  `/health` and config status. Hand-rolled MCP 2025-06-18 subset, no new
-  dependencies; `--profile client` exposes read-only tools for client keys.
+  `config_validate` (dry-run the boot checks and report a summary, never
+  touching disk), `routing_explain` (the live routing decision for a route and
+  prompt — the RCA tool), config get/status/reload, probes list/status/run,
+  models, metrics, events, and a reason-required, churn-guarded
+  `restart_request`. Server side: `PUT`/`GET /infernaut/v1/config`,
+  `POST /infernaut/v1/config/validate`, `POST /infernaut/v1/routing/explain`,
+  `GET /infernaut/v1/probes`, `POST /infernaut/v1/restart`, plus `boot_id` and
+  `uptime_seconds` on `/health` and config status. The restart uptime floor is
+  overridable via `INFERNAUT_RESTART_UPTIME_FLOOR_SECS`. Hand-rolled MCP
+  2025-06-18 subset, no new dependencies; `--profile client` exposes read-only
+  tools for client keys.
 - Deterministic physical IDs, virtual routes, exact aliases, and harness
   recipes.
 - Model pools: operator-declared interchangeable members behind one `pool/`

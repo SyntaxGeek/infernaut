@@ -10,7 +10,9 @@ The gateway serves a shared lab; a bad restart takes it down for everyone.
   live reload, one transaction), `config_status`/`health` (generation,
   `boot_id`, `uptime_seconds`), `restart_request` (reason required; refuses
   when nothing cold changed and inside the throttle window), probes/metrics/
-  events reads. The rules below are what those tools enforce server-side.
+  events reads, and `routing_explain` (route + prompt → the live decision, the
+  RCA tool for misrouted requests). The rules below are what those tools
+  enforce server-side.
 - Without MCP, follow the shell contract below.
 
 ## Edit atomically
