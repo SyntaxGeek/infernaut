@@ -19,6 +19,21 @@ The gateway serves a shared lab; a bad restart takes it down for everyone.
 - Use `infernaut config doctor <path> --json` for actionable hints: provider
   reachability, credential presence, and model reconciliation findings.
 
+## Reload instead of restart
+
+- Config changes apply live. After editing atomically, trigger a reload:
+  `POST /infernaut/v1/config/reload` with the server key, or
+  `docker kill --signal=HUP <container>`.
+- The gateway validates the file itself (same checks as boot). A rejected
+  reload keeps serving the previous generation; `GET
+  /infernaut/v1/config/status` and `config_error` on `/health` report why.
+- Cold fields (`server.listen`, `server.api_key_env`, `server.model_id_format`,
+  `server.model_order`, `server.catalog_refresh_seconds`, `plugins`) are
+  listed under `needs_restart` in the response and only take effect at the
+  next restart. Restart (fast, below) only for those or a new binary.
+- Reload never kills in-flight requests; they finish on the generation they
+  started with.
+
 ## Restart fast
 
 - Fast restart: `docker restart -t 1 <container>`.

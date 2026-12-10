@@ -10,9 +10,10 @@ python3 tests/mock_provider.py &
 mock_pid=$!
 python3 tests/mock_provider.py 18082 &
 mock2_pid=$!
+cp tests/e2e.toml target/e2e-live.toml
 INFERNAUT_API_KEY=e2e-secret \
   E2E_HERMES_KEY=hermes-e2e-secret \
-  cargo run --quiet -- tests/e2e.toml &
+  cargo run --quiet -- target/e2e-live.toml &
 router_pid=$!
 cloud_router_pid=""
 trap 'kill "$router_pid" ${cloud_router_pid:-} "$mock_pid" "$mock2_pid" 2>/dev/null || true' EXIT
@@ -507,4 +508,41 @@ for _ in {1..30}; do
 done
 grep -q '"id":"e2e-signature"' target/sniffer-e2e-output/findings-*.jsonl
 
+
+# Hot config reload: valid edits apply in place (cold fields are reported),
+# a no-op edit is debounced, and a broken edit is refused while the previous
+# generation keeps serving. Generation bumps on every attempt, applied or not.
+reload_auth=(-H 'Authorization: Bearer e2e-secret')
+status=$(curl --silent --fail \
+  http://127.0.0.1:14040/infernaut/v1/config/status "${reload_auth[@]}")
+[[ "$(jq -r '.generation' <<<"$status")" == "1" ]]
+sed -i 's/catalog_refresh_seconds = 60/catalog_refresh_seconds = 90/' \
+  target/e2e-live.toml
+outcome=$(curl --silent --fail --request POST \
+  http://127.0.0.1:14040/infernaut/v1/config/reload "${reload_auth[@]}")
+[[ "$(jq -r '.applied' <<<"$outcome")" == "true" ]]
+[[ "$(jq -r '.generation' <<<"$outcome")" == "2" ]]
+[[ "$(jq -r '.needs_restart[]' <<<"$outcome")" == "server.catalog_refresh_seconds" ]]
+[[ "$(curl --silent --fail \
+  http://127.0.0.1:14040/infernaut/v1/config/status "${reload_auth[@]}" | jq -r '.generation')" == "2" ]]
+outcome=$(curl --silent --fail --request POST \
+  http://127.0.0.1:14040/infernaut/v1/config/reload "${reload_auth[@]}")
+[[ "$(jq -r '.no_change' <<<"$outcome")" == "true" ]]
+printf '\nthis = = = broken\n' >>target/e2e-live.toml
+code=$(curl --silent --output /dev/null --write-out '%{http_code}' --request POST \
+  http://127.0.0.1:14040/infernaut/v1/config/reload "${reload_auth[@]}")
+[[ "$code" == "422" ]]
+[[ "$(curl --silent http://127.0.0.1:14040/health | jq -r '.status')" == "ok" ]]
+[[ -n "$(curl --silent http://127.0.0.1:14040/health | jq -r '.config_error // empty')" ]]
+curl --silent --fail http://127.0.0.1:14040/v1/chat/completions \
+  "${reload_auth[@]}" -H 'Content-Type: application/json' \
+  --data '{"model":"mock/alpha","messages":[{"role":"user","content":"still serving"}]}' \
+  >/dev/null
+cp tests/e2e.toml target/e2e-live.toml
+outcome=$(curl --silent --fail --request POST \
+  http://127.0.0.1:14040/infernaut/v1/config/reload "${reload_auth[@]}")
+[[ "$(jq -r '.applied' <<<"$outcome")" == "true" ]]
+status=$(curl --silent --fail \
+  http://127.0.0.1:14040/infernaut/v1/config/status "${reload_auth[@]}")
+[[ "$(jq -r '.config_error' <<<"$status")" == "null" ]]
 echo "Infernaut end-to-end test passed"

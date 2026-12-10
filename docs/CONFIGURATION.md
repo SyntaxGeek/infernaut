@@ -451,8 +451,8 @@ The final screen shows the staged TOML diff and current doctor findings. Press
 5. atomically replaces the configured file.
 
 The editor preserves comments and formatting in untouched TOML sections. A
-section changed through a structured editor may be normalized. Restart the
-Infernaut process after saving; live configuration reload is not implied.
+section changed through a structured editor may be normalized. After saving,
+trigger a configuration reload (see below) instead of restarting.
 
 ## Safe config changes
 
@@ -460,10 +460,16 @@ Configurations loaded by a running gateway should be changed the same way:
 
 1. Write the new TOML atomically — a temporary sibling file renamed over the
    configured path — so a concurrent reader never sees a partial file.
-2. Run `config validate <path>` and require exit 0 before restarting the
-   server; a configuration that fails validation will not boot. Use
-   `config doctor <path> --json` for actionable diagnostics.
-3. Restart to load the change; live configuration reload is not implied.
+2. Reload instead of restarting: `POST /infernaut/v1/config/reload` with the
+   server key, or `docker kill --signal=HUP <container>`. The gateway
+   validates the file with the same checks as boot; a rejected reload keeps
+   serving the previous generation and reports the reason via `GET
+   /infernaut/v1/config/status` and `config_error` on `GET /health`.
+   In-flight requests finish on the generation they started with.
+3. Restart (validate first, then a fast restart) only for a new binary or
+   cold fields — `server.listen`, `server.api_key_env`, `server.model_id_format`,
+   `server.model_order`, `server.catalog_refresh_seconds`, `plugins` — which
+   reload lists under `needs_restart`.
 
 If the server started from a broken live configuration, it falls back to the
 last-known-good configuration, logs loudly, and reports a `config_error` field

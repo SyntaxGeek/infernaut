@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     net::SocketAddr,
     path::Path,
@@ -316,7 +316,7 @@ impl RoutingEffort {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PluginConfig {
     pub id: String,
@@ -646,7 +646,7 @@ impl ModelIdFormat {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ProviderConfig {
     pub id: String,
     #[serde(default)]
@@ -831,7 +831,7 @@ impl ProviderConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct RouteConfig {
     pub id: String,
     #[serde(default)]
@@ -884,7 +884,7 @@ pub enum PoolSelection {
 /// a pool owns runtime selection state: in-flight counts and conversation
 /// affinity pins. Members are operator-asserted equivalents; Infernaut never
 /// verifies that members serve the same weights.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PoolConfig {
     pub id: String,
@@ -959,6 +959,64 @@ impl Config {
         config.migrate_legacy_recipes();
         config.validate()?;
         Ok(config)
+    }
+
+    /// Parse, migrate, and validate from exact bytes. The reload path parses
+    /// the bytes it read instead of re-reading the file, so the applied
+    /// configuration is always the validated one. `path` labels errors only;
+    /// the bytes are authoritative.
+    pub fn parse_bytes(bytes: &[u8], path: &Path) -> Result<Self> {
+        let raw = std::str::from_utf8(bytes)
+            .with_context(|| format!("failed to parse configuration at {}", path.display()))?;
+        let mut config: Self = toml::from_str(raw)
+            .with_context(|| format!("failed to parse configuration at {}", path.display()))?;
+        config.migrate_legacy_recipes();
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// The environment-key checks shared by boot and reload: the server key
+    /// environment variable must resolve non-empty, every enabled client's
+    /// key environment variable must resolve non-empty, and no two resolved
+    /// keys may collide. Boot runs this after `load`; reload runs it on the
+    /// exact bytes it is about to apply, so the two can never diverge.
+    pub fn validate_environment_keys(&self) -> Result<()> {
+        if let Some(environment_name) = &self.server.api_key_env
+            && std::env::var(environment_name).map_or(true, |value| value.is_empty())
+        {
+            bail!(
+                "server.api_key_env names '{}', but that environment variable is missing or empty",
+                environment_name
+            );
+        }
+        let mut configured_keys = BTreeSet::new();
+        if let Some(environment_name) = &self.server.api_key_env
+            && let Ok(value) = std::env::var(environment_name)
+        {
+            configured_keys.insert(value);
+        }
+        for client in self.clients.iter().filter(|client| !client.disabled) {
+            let value = std::env::var(&client.api_key_env).with_context(|| {
+                format!(
+                    "client '{}' api_key_env names '{}', but that environment variable is missing",
+                    client.id, client.api_key_env
+                )
+            })?;
+            if value.is_empty() {
+                bail!(
+                    "client '{}' api_key_env '{}' is empty",
+                    client.id,
+                    client.api_key_env
+                );
+            }
+            if !configured_keys.insert(value) {
+                bail!(
+                    "client '{}' resolves to an API key already used by the server or another client",
+                    client.id
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Load the live config, falling back to the last-known-good snapshot when

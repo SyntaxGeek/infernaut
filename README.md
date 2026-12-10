@@ -175,10 +175,14 @@ cron jobs and harness features are covered in
 
 Agents editing configuration should follow the
 [agent operations contract](AGENTS.md): write the new TOML atomically (temp
-file plus rename), then `cargo run --release -- config validate infernaut.toml`
-and require exit 0 before restarting. For containers, restart fast with
-`docker restart -t 1 <container>`; a plain `docker restart` honors the
-16-minute graceful drain and is only wanted when draining in-flight requests.
+file plus rename), then reload live — `POST /infernaut/v1/config/reload` with
+the server key or `docker kill --signal=HUP <container>`. The gateway
+validates with the boot checks; a rejected reload keeps serving the previous
+generation. Restart only for a new binary or cold fields, and then validate
+(`cargo run --release -- config validate infernaut.toml`, exit 0) and restart
+fast with `docker restart -t 1 <container>`; a plain `docker restart` honors
+the 16-minute graceful drain and is only wanted when draining in-flight
+requests.
 
 ### Cloud and subscription providers
 

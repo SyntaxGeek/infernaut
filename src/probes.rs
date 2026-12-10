@@ -15,7 +15,8 @@ use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::{
     catalog::{Catalog, DiscoveredModel},
-    config::{Config, ProbeMode, ProviderConfig},
+    config::{ProbeMode, ProviderConfig},
+    reload::ConfigSwap,
 };
 
 const PROBE_VERSION: &str = "conformance.v1";
@@ -88,7 +89,7 @@ impl Drop for InferenceGuard {
 
 #[derive(Clone)]
 pub struct ProbeManager {
-    config: Arc<Config>,
+    config: ConfigSwap,
     catalog: Arc<RwLock<Catalog>>,
     client: reqwest::Client,
     resources: ResourceCoordinator,
@@ -224,7 +225,7 @@ enum ProbeAbort {
 
 impl ProbeManager {
     pub fn new(
-        config: Arc<Config>,
+        config: ConfigSwap,
         catalog: Arc<RwLock<Catalog>>,
         client: reqwest::Client,
         resources: ResourceCoordinator,
@@ -243,9 +244,10 @@ impl ProbeManager {
     }
 
     pub async fn plan(&self, requested_model: &str) -> Result<ProbePlan, ProbeError> {
+        let applied = self.config.load();
         let catalog = self.catalog.read().await;
         let resolved = catalog
-            .resolve(&self.config, requested_model)
+            .resolve(&applied.config, requested_model)
             .map_err(|error| ProbeError::Model(error.to_string()))?;
         let model = catalog
             .models
@@ -264,8 +266,8 @@ impl ProbeManager {
             loaded: model.loaded,
             would_cold_start,
             tests: PROBE_TESTS.iter().map(|test| (*test).to_owned()).collect(),
-            max_output_tokens_per_test: self.config.probes.max_output_tokens,
-            timeout_seconds_per_operation: self.config.probes.timeout_seconds,
+            max_output_tokens_per_test: applied.config.probes.max_output_tokens,
+            timeout_seconds_per_operation: applied.config.probes.timeout_seconds,
             estimated_max_requests: PROBE_TESTS.len(),
             cached_evidence,
             runtime_state_may_change: would_cold_start,
@@ -273,12 +275,13 @@ impl ProbeManager {
     }
 
     pub async fn submit(&self, request: ProbeRequest) -> Result<ProbeJob, ProbeError> {
-        if self.config.probes.mode == ProbeMode::Off {
+        let applied = self.config.load();
+        if applied.config.probes.mode == ProbeMode::Off {
             return Err(ProbeError::Disabled);
         }
         let plan = self.plan(&request.model).await?;
         if plan.would_cold_start
-            && self.config.probes.only_loaded_models
+            && applied.config.probes.only_loaded_models
             && !request.allow_cold_start
         {
             return Err(ProbeError::ColdStartDenied(plan.resolved_model));
@@ -386,10 +389,11 @@ impl ProbeManager {
     }
 
     async fn run_job(&self, id: String, control: Arc<JobControl>) {
+        let applied = self.config.load();
         let _runner = self.runner.lock().await;
         self.set_status(&id, ProbeJobStatus::WaitingForIdle, None)
             .await;
-        let grace = Duration::from_secs(self.config.probes.idle_grace_seconds);
+        let grace = Duration::from_secs(applied.config.probes.idle_grace_seconds);
         if let Err(abort) = self.resources.wait_until_idle(grace, &control).await {
             self.finish_aborted(&id, abort).await;
             return;
@@ -464,7 +468,7 @@ impl ProbeManager {
                 Err(ProbeAbort::Timeout) => results.push(ProbeTestResult {
                     test: test.to_owned(),
                     passed: false,
-                    latency_ms: self.config.probes.timeout_seconds * 1000,
+                    latency_ms: applied.config.probes.timeout_seconds * 1000,
                     detail: "probe operation timed out".into(),
                 }),
                 Err(ProbeAbort::Request(error)) => results.push(ProbeTestResult {
@@ -518,6 +522,7 @@ impl ProbeManager {
         &self,
         id: &str,
     ) -> Result<(DiscoveredModel, ProviderConfig), String> {
+        let applied = self.config.load();
         let model_id = self
             .jobs
             .read()
@@ -534,7 +539,7 @@ impl ProbeManager {
             .find(|model| model.id == model_id)
             .cloned()
             .ok_or_else(|| "model disappeared from catalog".to_owned())?;
-        let provider = self
+        let provider = applied
             .config
             .provider(&model.provider)
             .cloned()
@@ -549,8 +554,9 @@ impl ProbeManager {
         model: &str,
         control: &JobControl,
     ) -> Result<ProbeTestResult, ProbeAbort> {
+        let applied = self.config.load();
         let started = Instant::now();
-        let payload = probe_payload(test, model, self.config.probes.max_output_tokens);
+        let payload = probe_payload(test, model, applied.config.probes.max_output_tokens);
         let url = format!(
             "{}/chat/completions",
             provider.effective_base_url().trim_end_matches('/')
@@ -595,17 +601,18 @@ impl ProbeManager {
     where
         F: Future<Output = Result<T, reqwest::Error>>,
     {
+        let applied = self.config.load();
         if control.cancelled.load(Ordering::SeqCst) {
             return Err(ProbeAbort::Cancelled);
         }
         if self.resources.has_active_inference() {
             return Err(ProbeAbort::Preempted);
         }
-        let timeout = Duration::from_secs(self.config.probes.timeout_seconds);
+        let timeout = Duration::from_secs(applied.config.probes.timeout_seconds);
         tokio::select! {
             biased;
             _ = control.notify.notified() => Err(ProbeAbort::Cancelled),
-            _ = self.resources.inference_started.notified(), if self.config.probes.cancel_on_inference => Err(ProbeAbort::Preempted),
+            _ = self.resources.inference_started.notified(), if applied.config.probes.cancel_on_inference => Err(ProbeAbort::Preempted),
             result = tokio::time::timeout(timeout, future) => match result {
                 Ok(Ok(value)) => Ok(value),
                 Ok(Err(error)) => Err(ProbeAbort::Request(error.to_string())),

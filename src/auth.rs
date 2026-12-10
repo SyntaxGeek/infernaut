@@ -103,7 +103,7 @@ impl AuthManager {
     }
 
     #[cfg(test)]
-    fn at(path: PathBuf) -> Self {
+    pub(crate) fn at(path: PathBuf) -> Self {
         Self {
             path,
             refresh_lock: Arc::new(Mutex::new(())),

@@ -13,13 +13,15 @@ mod mission_audio;
 mod observe_tui;
 mod plugins;
 mod probes;
+mod reload;
 mod routing;
 mod storage;
 mod telemetry;
 
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use hyper::{Request, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use tokio::{
@@ -33,7 +35,17 @@ use tracing_subscriber::EnvFilter;
 use crate::plugins::PluginManager;
 use crate::probes::{ProbeManager, ResourceCoordinator};
 use crate::routing::{PoolBalancer, RoutingEngine};
-use crate::{app::AppState, auth::AuthManager, catalog::Catalog, config::Config, metrics::Metrics};
+use crate::{
+    app::AppState,
+    auth::AuthManager,
+    catalog::Catalog,
+    config::Config,
+    metrics::Metrics,
+    reload::{
+        AppliedConfig, ApplySource, ConfigStamp, ConfigSwap, ReloadSupervisor, now_unix,
+        stamp_from_bytes,
+    },
+};
 
 fn main() -> Result<()> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
@@ -213,41 +225,44 @@ async fn async_main(arguments: Vec<String>) -> Result<()> {
     }
     let config = Arc::new(config);
 
-    if let Some(environment_name) = &config.server.api_key_env
-        && std::env::var(environment_name).map_or(true, |value| value.is_empty())
-    {
-        bail!(
-            "server.api_key_env names '{}', but that environment variable is missing or empty",
-            environment_name
-        );
-    }
-    let mut configured_keys = BTreeSet::new();
-    if let Some(environment_name) = &config.server.api_key_env
-        && let Ok(value) = std::env::var(environment_name)
-    {
-        configured_keys.insert(value);
-    }
-    for client in config.clients.iter().filter(|client| !client.disabled) {
-        let value = std::env::var(&client.api_key_env).with_context(|| {
-            format!(
-                "client '{}' api_key_env names '{}', but that environment variable is missing",
-                client.id, client.api_key_env
-            )
-        })?;
-        if value.is_empty() {
-            bail!(
-                "client '{}' api_key_env '{}' is empty",
-                client.id,
-                client.api_key_env
+    // Stamp the applied bytes so a later reload can detect no-ops and TOCTOU
+    // changes; when boot fell back to the snapshot, the applied bytes came
+    // from the snapshot file, not the live one.
+    let stamp_source = if config_error.is_some() {
+        last_good_path
+            .as_deref()
+            .expect("fallback implies a snapshot path")
+            .to_path_buf()
+    } else {
+        config_path.clone()
+    };
+    let stamp = match std::fs::read(&stamp_source) {
+        Ok(bytes) => stamp_from_bytes(stamp_source.clone(), &bytes, ApplySource::Boot),
+        Err(error) => {
+            warn!(
+                %error,
+                config = %stamp_source.display(),
+                "failed to stamp boot configuration"
             );
+            ConfigStamp {
+                path: stamp_source,
+                sha256: String::new(),
+                mtime_unix: 0,
+                applied_at_unix: now_unix(),
+                source: ApplySource::Boot,
+            }
         }
-        if !configured_keys.insert(value) {
-            bail!(
-                "client '{}' resolves to an API key already used by the server or another client",
-                client.id
-            );
-        }
-    }
+    };
+    let config_swap: ConfigSwap = Arc::new(ArcSwap::from_pointee(AppliedConfig {
+        config: config.clone(),
+        error: config_error,
+        stamp,
+        generation: 1,
+    }));
+
+    // Boot and reload share the identical environment-key checks, so a
+    // configuration that passes one can never diverge from the other.
+    config.validate_environment_keys()?;
 
     let client = reqwest::Client::builder()
         // Provider redirects must never replay private prompts to another destination.
@@ -277,16 +292,24 @@ async fn async_main(arguments: Vec<String>) -> Result<()> {
     }
 
     let catalog = Arc::new(RwLock::new(initial_catalog));
+    let reload = Arc::new(ReloadSupervisor::new(
+        config_path.clone(),
+        last_good_path,
+        config_swap.clone(),
+        catalog.clone(),
+        client.clone(),
+        auth.clone(),
+    ));
     let resources = ResourceCoordinator::new();
     let probes = ProbeManager::new(
-        config.clone(),
+        config_swap.clone(),
         catalog.clone(),
         client.clone(),
         resources.clone(),
     );
     let state = AppState {
-        config: config.clone(),
-        config_error,
+        config: config_swap,
+        reload,
         catalog,
         client,
         auth,
@@ -299,7 +322,15 @@ async fn async_main(arguments: Vec<String>) -> Result<()> {
         pools: PoolBalancer::new(),
         telemetry: telemetry::TelemetryHub::default(),
     };
-    spawn_catalog_refresh(state.clone());
+    spawn_catalog_refresh(
+        state.config.clone(),
+        state.catalog.clone(),
+        state.client.clone(),
+        state.auth.clone(),
+    );
+
+    #[cfg(unix)]
+    spawn_reload_signal(state.reload.clone());
 
     let listener = TcpListener::bind(config.server.listen)
         .await
@@ -377,6 +408,50 @@ async fn shutdown_signal() {
     }
 }
 
+#[cfg(unix)]
+fn spawn_reload_signal(supervisor: Arc<ReloadSupervisor>) {
+    tokio::spawn(async move {
+        let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .expect("install SIGHUP handler");
+        while hangup.recv().await.is_some() {
+            info!("SIGHUP received; reloading configuration");
+            // Coalesce bursts: retry while another reload is in flight
+            // (endpoint or a queued signal), then take one last pass.
+            let mut attempts = 0_u32;
+            loop {
+                match supervisor.try_reload().await {
+                    Ok(outcome) => {
+                        if let Some(error) = &outcome.error {
+                            error!(
+                                %error,
+                                generation = outcome.generation,
+                                "config reload rejected; previous generation still serving"
+                            );
+                        } else if outcome.no_change {
+                            info!("config reload skipped; file unchanged");
+                        } else {
+                            info!(
+                                generation = outcome.generation,
+                                needs_restart = ?outcome.needs_restart,
+                                "config reload applied"
+                            );
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        attempts += 1;
+                        if attempts >= 20 {
+                            warn!("config reload still busy; dropping this SIGHUP request");
+                            break;
+                        }
+                        time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn config_path_hint(arguments: &[String]) -> PathBuf {
     let explicit = match arguments.first().map(String::as_str) {
         Some("configure" | "observe") => arguments
@@ -403,68 +478,79 @@ fn config_path_hint(arguments: &[String]) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("infernaut.toml"))
 }
 
-fn spawn_catalog_refresh(state: AppState) {
-    let seconds = state.config.server.catalog_refresh_seconds.max(1);
+fn spawn_catalog_refresh(
+    config: ConfigSwap,
+    catalog: Arc<RwLock<Catalog>>,
+    client: reqwest::Client,
+    auth: AuthManager,
+) {
+    // shortcut: interval is fixed at boot; the reload supervisor re-arms the task (PR 2)
+    let seconds = config.load().config.server.catalog_refresh_seconds.max(1);
     tokio::spawn(async move {
         let mut interval = time::interval(Duration::from_secs(seconds));
         interval.tick().await;
         loop {
             interval.tick().await;
-            let refreshed = Catalog::discover(
-                state.config.clone(),
-                state.client.clone(),
-                state.auth.clone(),
-            )
-            .await;
-            let previous_ids = state
-                .catalog
-                .read()
-                .await
-                .models
-                .iter()
-                .map(|model| model.id.clone())
-                .collect::<BTreeSet<_>>();
-            let refreshed_ids = refreshed
-                .models
-                .iter()
-                .map(|model| model.id.clone())
-                .collect::<BTreeSet<_>>();
-            let added = refreshed_ids
-                .difference(&previous_ids)
-                .cloned()
-                .collect::<Vec<_>>();
-            let removed = previous_ids
-                .difference(&refreshed_ids)
-                .cloned()
-                .collect::<Vec<_>>();
-            if !added.is_empty() || !removed.is_empty() {
-                info!(
-                    added_count = added.len(),
-                    removed_count = removed.len(),
-                    added = ?limited_ids(&added),
-                    removed = ?limited_ids(&removed),
-                    "provider model catalog changed"
-                );
-                let reconciliation = config_editor::reconcile_models(&state.config, &refreshed);
-                let unclassified = reconciliation
-                    .iter()
-                    .filter(|model| {
-                        model.state == config_editor::ModelProfileState::Unclassified
-                            && added.contains(&model.model)
-                    })
-                    .map(|model| model.model.clone())
-                    .collect::<Vec<_>>();
-                if !unclassified.is_empty() {
-                    warn!(
-                        count = unclassified.len(),
-                        models = ?limited_ids(&unclassified),
-                        "new models are unclassified; run `infernaut configure` or `infernaut config doctor`"
-                    );
-                }
-            }
-            *state.catalog.write().await = refreshed;
+            catalog_refresh_tick(config.load().config.clone(), &catalog, &client, &auth).await;
         }
     });
+}
+
+/// One refresh tick: discovers against the passed (current) config, logs the
+/// model diff, reconciles profiles, and installs the refreshed catalog.
+async fn catalog_refresh_tick(
+    config: Arc<Config>,
+    catalog: &Arc<RwLock<Catalog>>,
+    client: &reqwest::Client,
+    auth: &AuthManager,
+) {
+    let refreshed = Catalog::discover(config.clone(), client.clone(), auth.clone()).await;
+    let previous_ids = catalog
+        .read()
+        .await
+        .models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect::<BTreeSet<_>>();
+    let refreshed_ids = refreshed
+        .models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect::<BTreeSet<_>>();
+    let added = refreshed_ids
+        .difference(&previous_ids)
+        .cloned()
+        .collect::<Vec<_>>();
+    let removed = previous_ids
+        .difference(&refreshed_ids)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !added.is_empty() || !removed.is_empty() {
+        info!(
+            added_count = added.len(),
+            removed_count = removed.len(),
+            added = ?limited_ids(&added),
+            removed = ?limited_ids(&removed),
+            "provider model catalog changed"
+        );
+        let reconciliation = config_editor::reconcile_models(&config, &refreshed);
+        let unclassified = reconciliation
+            .iter()
+            .filter(|model| {
+                model.state == config_editor::ModelProfileState::Unclassified
+                    && added.contains(&model.model)
+            })
+            .map(|model| model.model.clone())
+            .collect::<Vec<_>>();
+        if !unclassified.is_empty() {
+            warn!(
+                count = unclassified.len(),
+                models = ?limited_ids(&unclassified),
+                "new models are unclassified; run `infernaut configure` or `infernaut config doctor`"
+            );
+        }
+    }
+    *catalog.write().await = refreshed;
 }
 
 fn limited_ids(ids: &[String]) -> Vec<&str> {
@@ -517,5 +603,80 @@ mod tests {
                 "arguments={input:?}"
             );
         }
+    }
+
+    fn tick_test_config(provider_id: &str) -> Config {
+        let mut config: Config = toml::from_str("").unwrap();
+        config.providers.push(crate::config::ProviderConfig {
+            id: provider_id.to_owned(),
+            kind: Default::default(),
+            title: String::new(),
+            alias: None,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            realm: "local".to_owned(),
+            api_key_env: None,
+            oauth_client_id: None,
+            anthropic_compat: None,
+            include_models: Vec::new(),
+            exclude_models: Vec::new(),
+            models: Vec::new(),
+            priority: 0,
+            auto_load: false,
+            jit_load: false,
+            load_context_length: None,
+            disabled: false,
+        });
+        config
+    }
+
+    async fn catalog_provider_ids(catalog: &Arc<RwLock<Catalog>>) -> Vec<String> {
+        catalog
+            .read()
+            .await
+            .providers
+            .iter()
+            .map(|provider| provider.id.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn catalog_refresh_tick_uses_the_current_applied_generation() {
+        let swap: ConfigSwap = Arc::new(ArcSwap::from_pointee(AppliedConfig {
+            config: Arc::new(tick_test_config("alpha")),
+            error: None,
+            stamp: stamp_from_bytes(PathBuf::from("infernaut.toml"), b"abc", ApplySource::Boot),
+            generation: 1,
+        }));
+        let catalog = Arc::new(RwLock::new(Catalog::default()));
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let auth = AuthManager::at(std::env::temp_dir().join("infernaut-tick-test-auth"));
+
+        catalog_refresh_tick(swap.load().config.clone(), &catalog, &client, &auth).await;
+        assert_eq!(
+            catalog_provider_ids(&catalog).await,
+            vec!["alpha".to_owned()]
+        );
+
+        crate::reload::apply(
+            &swap,
+            AppliedConfig {
+                config: Arc::new(tick_test_config("beta")),
+                error: None,
+                stamp: stamp_from_bytes(
+                    PathBuf::from("infernaut.toml"),
+                    b"def",
+                    ApplySource::Reload,
+                ),
+                generation: 2,
+            },
+        );
+        catalog_refresh_tick(swap.load().config.clone(), &catalog, &client, &auth).await;
+        assert_eq!(
+            catalog_provider_ids(&catalog).await,
+            vec!["beta".to_owned()]
+        );
     }
 }

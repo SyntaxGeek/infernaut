@@ -16,6 +16,12 @@ the project intends to use [Semantic Versioning](https://semver.org/).
 
 - Unified OpenAI- and Anthropic-compatible model gateway.
 - Local and cloud provider discovery with explicit privacy realms.
+- Live configuration reload: apply edits with
+  `POST /infernaut/v1/config/reload` (server key) or SIGHUP. Reload validates
+  with the boot checks, swaps atomically, keeps in-flight requests on their
+  generation, refuses broken files while serving the previous generation,
+  refreshes the last-known-good snapshot on success, and reports cold fields
+  that still need a restart.
 - Deterministic physical IDs, virtual routes, exact aliases, and harness
   recipes.
 - Model pools: operator-declared interchangeable members behind one `pool/`

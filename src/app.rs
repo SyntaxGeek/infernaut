@@ -38,6 +38,7 @@ use crate::{
     metrics::Metrics,
     plugins::{EventContext, PluginManager},
     probes::{ProbeError, ProbeManager, ProbeRequest, ResourceCoordinator},
+    reload::{ConfigSwap, ReloadSupervisor},
     routing::{PoolBalancer, RoutingEngine},
     telemetry::{ClientIdentity, RequestTelemetry, TelemetryHub, TelemetryStage},
 };
@@ -47,10 +48,12 @@ type ResponseBody = UnsyncBoxBody<Bytes, BoxError>;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub config: Arc<Config>,
-    /// Original config error chain when the gateway booted from the
-    /// last-known-good snapshot; absent on a normal boot.
-    pub config_error: Option<String>,
+    /// Current applied configuration generation. Handlers load once per
+    /// request, so an in-flight request keeps the generation it started with.
+    pub config: ConfigSwap,
+    /// Owns the reload supervisor; the admin reload and status endpoints
+    /// trigger through it.
+    pub reload: Arc<ReloadSupervisor>,
     pub catalog: Arc<RwLock<Catalog>>,
     pub client: reqwest::Client,
     pub auth: AuthManager,
@@ -79,11 +82,12 @@ async fn handle_inner(
     state: AppState,
     peer: Option<SocketAddr>,
 ) -> Result<Response<ResponseBody>, Infallible> {
+    let applied = state.config.load();
     let path = request.uri().path().to_owned();
     let authenticated_as = if is_public_unauthenticated_request(request.method(), &path) {
         AuthenticatedAs::Admin
     } else {
-        let Some(authenticated) = authenticate_request(&request, &state.config) else {
+        let Some(authenticated) = authenticate_request(&request, &applied.config) else {
             warn!(
                 method = %request.method(),
                 endpoint = path,
@@ -143,18 +147,18 @@ async fn handle_inner(
     } else if method == Method::GET && path.starts_with("/v1/models/") {
         let requested = path.trim_start_matches("/v1/models/");
         let catalog = state.catalog.read().await;
-        let exclusive_recipe = authenticated_as.exclusive_recipe(&state.config);
-        let selectable_recipes = authenticated_as.selectable_recipes(&state.config);
+        let exclusive_recipe = authenticated_as.exclusive_recipe(&applied.config);
+        let selectable_recipes = authenticated_as.selectable_recipes(&applied.config);
         let model = exclusive_recipe
-            .and_then(|recipe| catalog.recipe_model_object(&state.config, recipe, requested))
+            .and_then(|recipe| catalog.recipe_model_object(&applied.config, recipe, requested))
             .or_else(|| {
                 if exclusive_recipe.is_some() {
                     None
                 } else if selectable_recipes.is_empty() {
-                    catalog.model_object(&state.config, requested)
+                    catalog.model_object(&applied.config, requested)
                 } else {
                     catalog
-                        .catalog_with_selectable_recipes(&state.config, &selectable_recipes)
+                        .catalog_with_selectable_recipes(&applied.config, &selectable_recipes)
                         .data
                         .into_iter()
                         .find(|model| model.id == requested)
@@ -193,16 +197,16 @@ async fn handle_inner(
             (Method::GET, "/health") => health_response(&state).await,
             (Method::GET, "/v1/models") => {
                 let catalog = state.catalog.read().await;
-                if let Some(recipe) = authenticated_as.exclusive_recipe(&state.config) {
+                if let Some(recipe) = authenticated_as.exclusive_recipe(&applied.config) {
                     json_response(
                         StatusCode::OK,
-                        &catalog.recipe_model_list(&state.config, recipe),
+                        &catalog.recipe_model_list(&applied.config, recipe),
                     )
                 } else {
-                    let recipes = authenticated_as.selectable_recipes(&state.config);
+                    let recipes = authenticated_as.selectable_recipes(&applied.config);
                     json_response(
                         StatusCode::OK,
-                        &catalog.catalog_with_selectable_recipes(&state.config, &recipes),
+                        &catalog.catalog_with_selectable_recipes(&applied.config, &recipes),
                     )
                 }
             }
@@ -240,13 +244,58 @@ async fn handle_inner(
             }
             (Method::POST, "/infernaut/v1/catalog/refresh") => {
                 let refreshed = Catalog::discover(
-                    state.config.clone(),
+                    applied.config.clone(),
                     state.client.clone(),
                     state.auth.clone(),
                 )
                 .await;
                 *state.catalog.write().await = refreshed.clone();
                 json_response(StatusCode::OK, &refreshed)
+            }
+            (Method::POST, "/infernaut/v1/config/reload") => {
+                match state.reload.try_reload().await {
+                    Err(_) => json_response(
+                        StatusCode::CONFLICT,
+                        &json!({
+                            "error": "reload_in_progress",
+                            "message": "A configuration reload is already in progress; retry shortly.",
+                        }),
+                    ),
+                    Ok(outcome) => {
+                        let counters = state.reload.reload_counters();
+                        let mut body = serde_json::to_value(&outcome)
+                            .expect("ReloadOutcome is plain serializable data");
+                        body["reload_successes"] = json!(counters.successes);
+                        body["reload_failures"] = json!(counters.failures);
+                        body["reload_no_change"] = json!(counters.no_change);
+                        if outcome.error.is_some() {
+                            body["message"] = json!(
+                                "Reload rejected; the previous configuration is still serving. Fix the configuration, validate it, and reload again."
+                            );
+                        }
+                        let status = if outcome.error.is_some() {
+                            StatusCode::UNPROCESSABLE_ENTITY
+                        } else {
+                            StatusCode::OK
+                        };
+                        json_response(status, &body)
+                    }
+                }
+            }
+            (Method::GET, "/infernaut/v1/config/status") => {
+                let applied = state.config.load();
+                json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "generation": applied.generation,
+                        "sha256": applied.stamp.sha256,
+                        "source": applied.stamp.source,
+                        "applied_at": applied.stamp.applied_at_unix,
+                        "mtime": applied.stamp.mtime_unix,
+                        "config_error": applied.error,
+                        "needs_restart_last": state.reload.last_needs_restart(),
+                    }),
+                )
             }
             (Method::POST, "/v1/chat/completions")
             | (Method::POST, "/v1/responses")
@@ -281,6 +330,7 @@ async fn handle_inner(
 }
 
 async fn health_response(state: &AppState) -> Response<ResponseBody> {
+    let applied = state.config.load();
     let catalog = state.catalog.read().await;
     let available = catalog
         .providers
@@ -304,10 +354,10 @@ async fn health_response(state: &AppState) -> Response<ResponseBody> {
         "available_providers": available,
         "configured_providers": catalog.providers.len(),
         "models": catalog.models.len(),
-        "named_clients": state.config.clients.iter()
+        "named_clients": applied.config.clients.iter()
             .filter(|client| !client.disabled)
             .count(),
-        "recipes": state.config.recipes.iter()
+        "recipes": applied.config.recipes.iter()
             .filter(|recipe| !recipe.disabled)
             .count(),
         "provider_models": provider_models,
@@ -315,16 +365,16 @@ async fn health_response(state: &AppState) -> Response<ResponseBody> {
         "catalog_refreshed_at": catalog.refreshed_at,
         "plugins": state.plugins.status_map(),
         "routing": {
-            "mode": state.config.routing.mode,
-            "loaded_model_preference": state.config.routing.loaded_model_preference,
-            "adaptive_routes": state.config.routes.iter()
+            "mode": applied.config.routing.mode,
+            "loaded_model_preference": applied.config.routing.loaded_model_preference,
+            "adaptive_routes": applied.config.routes.iter()
                 .filter(|route| route.strategy == RouteStrategy::Adaptive)
                 .count(),
         },
     });
     json_response(
         StatusCode::OK,
-        &attach_config_error(health, state.config_error.as_deref()),
+        &attach_config_error(health, applied.error.as_deref()),
     )
 }
 
@@ -347,6 +397,7 @@ async fn proxy_transcription_request(
     peer: Option<SocketAddr>,
     authenticated_client: Option<AuthenticatedClient>,
 ) -> Response<ResponseBody> {
+    let applied = state.config.load();
     let request_started = Instant::now();
     let incoming_headers = request.headers().clone();
     let client = client_identity(
@@ -464,7 +515,7 @@ async fn proxy_transcription_request(
     };
 
     let request_id = next_request_id();
-    let route = state
+    let route = applied
         .config
         .requested_route(&requested_model)
         .map(|route| route.qualified_id());
@@ -497,7 +548,7 @@ async fn proxy_transcription_request(
         .catalog
         .read()
         .await
-        .resolve_transcription(&state.config, &requested_model)
+        .resolve_transcription(&applied.config, &requested_model)
     {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -511,7 +562,7 @@ async fn proxy_transcription_request(
             return resolve_error_response(path, error);
         }
     };
-    let Some(provider) = state.config.provider(&resolved.provider).cloned() else {
+    let Some(provider) = applied.config.provider(&resolved.provider).cloned() else {
         pre_response_guard.disarm();
         return api_error_for_path(
             path,
@@ -533,7 +584,7 @@ async fn proxy_transcription_request(
             json!({ "provider": provider.id }),
         );
     }
-    let local_only = state.config.privacy_lock.mode == PrivacyMode::LocalOnly || request_privacy;
+    let local_only = applied.config.privacy_lock.mode == PrivacyMode::LocalOnly || request_privacy;
     if local_only && resolved.realm != "local" {
         emit_telemetry_failure(
             &state,
@@ -743,6 +794,7 @@ async fn proxy_speech_request(
     peer: Option<SocketAddr>,
     authenticated_client: Option<AuthenticatedClient>,
 ) -> Response<ResponseBody> {
+    let applied = state.config.load();
     let request_started = Instant::now();
     let incoming_headers = request.headers().clone();
     let client = client_identity(
@@ -839,7 +891,7 @@ async fn proxy_speech_request(
     };
 
     let request_id = next_request_id();
-    let route = state
+    let route = applied
         .config
         .requested_route(&requested_model)
         .map(|route| route.qualified_id());
@@ -869,7 +921,7 @@ async fn proxy_speech_request(
         .telemetry
         .pre_response_guard(&request_id, request_started);
     let resolved = match state.catalog.read().await.resolve_audio(
-        &state.config,
+        &applied.config,
         &requested_model,
         AudioService::Speech,
     ) {
@@ -885,7 +937,7 @@ async fn proxy_speech_request(
             return resolve_error_response(path, error);
         }
     };
-    let Some(provider) = state.config.provider(&resolved.provider).cloned() else {
+    let Some(provider) = applied.config.provider(&resolved.provider).cloned() else {
         pre_response_guard.disarm();
         return api_error_for_path(
             path,
@@ -907,7 +959,7 @@ async fn proxy_speech_request(
             json!({ "provider": provider.id }),
         );
     }
-    let local_only = state.config.privacy_lock.mode == PrivacyMode::LocalOnly || request_privacy;
+    let local_only = applied.config.privacy_lock.mode == PrivacyMode::LocalOnly || request_privacy;
     if local_only && resolved.realm != "local" {
         emit_telemetry_failure(
             &state,
@@ -1093,6 +1145,7 @@ async fn proxy_voice_catalog_request(
     peer: Option<SocketAddr>,
     authenticated_client: Option<AuthenticatedClient>,
 ) -> Response<ResponseBody> {
+    let applied = state.config.load();
     let request_started = Instant::now();
     let incoming_headers = request.headers().clone();
     let client = client_identity(
@@ -1124,13 +1177,13 @@ async fn proxy_voice_catalog_request(
         .catalog
         .read()
         .await
-        .resolve_default_audio(&state.config, AudioService::Speech)
+        .resolve_default_audio(&applied.config, AudioService::Speech)
     {
         Ok(resolved) => resolved,
         Err(error) => return resolve_error_response(path, error),
     };
     let requested_model = resolved.requested_id.clone();
-    let route = state
+    let route = applied
         .config
         .requested_route(&requested_model)
         .map(|route| route.qualified_id());
@@ -1159,7 +1212,7 @@ async fn proxy_voice_catalog_request(
     let mut pre_response_guard = state
         .telemetry
         .pre_response_guard(&request_id, request_started);
-    let Some(provider) = state.config.provider(&resolved.provider).cloned() else {
+    let Some(provider) = applied.config.provider(&resolved.provider).cloned() else {
         pre_response_guard.disarm();
         return api_error_for_path(
             path,
@@ -1170,7 +1223,7 @@ async fn proxy_voice_catalog_request(
             json!({ "provider": resolved.provider }),
         );
     };
-    let local_only = state.config.privacy_lock.mode == PrivacyMode::LocalOnly || request_privacy;
+    let local_only = applied.config.privacy_lock.mode == PrivacyMode::LocalOnly || request_privacy;
     if local_only && resolved.realm != "local" {
         pre_response_guard.disarm();
         return api_error_for_path(
@@ -1385,6 +1438,7 @@ async fn proxy_inference_request(
     peer: Option<SocketAddr>,
     authenticated_client: Option<AuthenticatedClient>,
 ) -> Response<ResponseBody> {
+    let applied = state.config.load();
     let request_started = Instant::now();
     let method = request.method().clone();
     let query = request.uri().query().map(str::to_owned);
@@ -1472,7 +1526,7 @@ async fn proxy_inference_request(
             json!({}),
         );
     };
-    let recipe_request_model = state
+    let recipe_request_model = applied
         .config
         .requested_alias(&requested_model)
         .filter(|alias| alias.target.starts_with("recipe/"))
@@ -1480,7 +1534,7 @@ async fn proxy_inference_request(
         .unwrap_or(&requested_model);
     let bound_recipe = authenticated_client
         .as_ref()
-        .and_then(|client| client.recipe_for_request(&state.config, recipe_request_model))
+        .and_then(|client| client.recipe_for_request(&applied.config, recipe_request_model))
         .cloned();
     if bound_recipe.is_none()
         && authenticated_client.is_some()
@@ -1556,7 +1610,7 @@ async fn proxy_inference_request(
                 .catalog
                 .read()
                 .await
-                .target_context_length(&state.config, &requested_slot.target);
+                .target_context_length(&applied.config, &requested_slot.target);
             if recipe.kind != crate::config::RecipeKind::ClaudeCode
                 || !crate::catalog::supports_claude_code_1m(context_length)
             {
@@ -1630,7 +1684,7 @@ async fn proxy_inference_request(
         .as_ref()
         .map(|recipe| format!("recipe/{}", recipe.id))
         .or_else(|| {
-            state
+            applied
                 .config
                 .requested_route(&dispatch_model)
                 .map(|_| requested_model.clone())
@@ -1735,15 +1789,15 @@ async fn proxy_inference_request(
         "inference request shape"
     );
 
-    let local_only = state.config.privacy_lock.mode == PrivacyMode::LocalOnly || request_privacy;
-    let requested_alias = state.config.requested_alias(&requested_model);
+    let local_only = applied.config.privacy_lock.mode == PrivacyMode::LocalOnly || request_privacy;
+    let requested_alias = applied.config.requested_alias(&requested_model);
     if let Some(alias) = requested_alias
         && let Some(context_length) = alias.context_length
     {
         let estimate_ratio = alias
             .target
             .strip_prefix("route/")
-            .and_then(|route_id| state.config.route(route_id))
+            .and_then(|route_id| applied.config.route(route_id))
             .and_then(|route| route.token_estimate_bytes_per_token);
         let required_tokens =
             crate::routing::estimated_required_tokens_with_ratio(&payload, estimate_ratio);
@@ -1767,7 +1821,7 @@ async fn proxy_inference_request(
             );
         }
     }
-    let mut effective_route = state.config.requested_route(&dispatch_model).cloned();
+    let mut effective_route = applied.config.requested_route(&dispatch_model).cloned();
     if let (Some(alias), Some(route)) = (requested_alias, effective_route.as_mut())
         && let Some(alias_contract) = alias.context_length
     {
@@ -1810,7 +1864,7 @@ async fn proxy_inference_request(
     let requested_route = effective_route.as_ref();
     if let Some(route) = requested_route
         && (route.strategy != RouteStrategy::Adaptive
-            || state.config.routing.mode == RoutingMode::Off)
+            || applied.config.routing.mode == RoutingMode::Off)
         && let Some(context_length) = route.context_length
     {
         let required_tokens = crate::routing::estimated_required_tokens_with_ratio(
@@ -1844,7 +1898,7 @@ async fn proxy_inference_request(
             .catalog
             .read()
             .await
-            .target_context_length(&state.config, &slot.target);
+            .target_context_length(&applied.config, &slot.target);
         if let Some(context_length) = context_length {
             let required_tokens =
                 crate::routing::estimated_required_tokens_with_ratio(&payload, None);
@@ -1888,12 +1942,12 @@ async fn proxy_inference_request(
     let routing = state.routing.scoped(&client_scope, session_id.as_deref());
     let pool_target = if dispatch_model.starts_with("pool/") || dispatch_model.starts_with("pool:")
     {
-        state.config.requested_pool(&dispatch_model)
+        applied.config.requested_pool(&dispatch_model)
     } else if let Some(alias) = requested_alias {
         alias
             .target
             .strip_prefix("pool/")
-            .and_then(|pool_id| state.config.pool(pool_id))
+            .and_then(|pool_id| applied.config.pool(pool_id))
     } else {
         None
     };
@@ -1953,13 +2007,13 @@ async fn proxy_inference_request(
     };
     request_telemetry.pool = pool_id.clone();
     let resolved = if let Some(route) = adaptive_route
-        && state.config.routing.mode != RoutingMode::Off
+        && applied.config.routing.mode != RoutingMode::Off
     {
         let catalog = state.catalog.read().await.clone();
         let outcome_result = if path == "/v1/messages" {
             routing
                 .evaluate_for_anthropic_messages(
-                    &state.config,
+                    &applied.config,
                     &catalog,
                     route,
                     &payload,
@@ -1969,7 +2023,7 @@ async fn proxy_inference_request(
         } else if recipe_compression_detected {
             routing
                 .evaluate_with_compression_hint(
-                    &state.config,
+                    &applied.config,
                     &catalog,
                     route,
                     &payload,
@@ -1979,7 +2033,7 @@ async fn proxy_inference_request(
                 .await
         } else {
             routing
-                .evaluate(&state.config, &catalog, route, &payload, local_only)
+                .evaluate(&applied.config, &catalog, route, &payload, local_only)
                 .await
         };
         let outcome = match outcome_result {
@@ -2018,10 +2072,10 @@ async fn proxy_inference_request(
             );
         }
         let recommended_model = outcome.selected.id.clone();
-        let resolved = if state.config.routing.mode == RoutingMode::Active {
+        let resolved = if applied.config.routing.mode == RoutingMode::Active {
             crate::catalog::ResolvedModel::from_discovered(&requested_model, &outcome.selected)
         } else {
-            match catalog.resolve(&state.config, &dispatch_model) {
+            match catalog.resolve(&applied.config, &dispatch_model) {
                 Ok(resolved) => resolved,
                 Err(error) => {
                     emit_telemetry_failure(
@@ -2049,7 +2103,7 @@ async fn proxy_inference_request(
             .map(|candidate| format!("{}={}", candidate.model, candidate.reasons.join("+")))
             .collect::<Vec<_>>();
         info!(
-            routing_mode = ?state.config.routing.mode,
+            routing_mode = ?applied.config.routing.mode,
             route = outcome.decision.route,
             task = outcome.decision.classification.task.as_str(),
             operation = outcome.decision.classification.operation.as_str(),
@@ -2085,7 +2139,7 @@ async fn proxy_inference_request(
         resolved
     } else {
         let catalog = state.catalog.read().await;
-        match catalog.resolve(&state.config, &dispatch_model) {
+        match catalog.resolve(&applied.config, &dispatch_model) {
             Ok(resolved) => resolved,
             Err(error) => {
                 emit_telemetry_failure(
@@ -2149,7 +2203,7 @@ async fn proxy_inference_request(
             }),
         );
     }
-    let Some(provider) = state.config.provider(&resolved.provider).cloned() else {
+    let Some(provider) = applied.config.provider(&resolved.provider).cloned() else {
         emit_telemetry_failure(
             &state,
             &request_telemetry,
@@ -3953,5 +4007,66 @@ mod tests {
             attached["config_error"],
             json!("failed to parse configuration at live.toml")
         );
+    }
+
+    fn health_test_state(error: Option<String>) -> AppState {
+        let config: ConfigSwap = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::reload::AppliedConfig {
+                config: Arc::new(toml::from_str("").unwrap()),
+                error,
+                stamp: crate::reload::stamp_from_bytes(
+                    std::path::PathBuf::from("infernaut.toml"),
+                    b"",
+                    crate::reload::ApplySource::Boot,
+                ),
+                generation: 1,
+            },
+        ));
+        AppState {
+            config: config.clone(),
+            reload: Arc::new(ReloadSupervisor::new(
+                std::path::PathBuf::from("infernaut.toml"),
+                None,
+                config.clone(),
+                Arc::new(RwLock::new(Catalog::default())),
+                reqwest::Client::new(),
+                AuthManager::at(std::env::temp_dir().join("infernaut-health-test-auth")),
+            )),
+            catalog: Arc::new(RwLock::new(Catalog::default())),
+            client: reqwest::Client::new(),
+            auth: AuthManager::at(std::env::temp_dir().join("infernaut-health-test-auth")),
+            metrics: Metrics::default(),
+            model_load_lock: Arc::new(Mutex::new(())),
+            resources: ResourceCoordinator::new(),
+            probes: ProbeManager::new(
+                config,
+                Arc::new(RwLock::new(Catalog::default())),
+                reqwest::Client::new(),
+                ResourceCoordinator::new(),
+            ),
+            plugins: PluginManager::start(&[]).unwrap(),
+            routing: RoutingEngine::default(),
+            pools: PoolBalancer::new(),
+            telemetry: TelemetryHub::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn health_json_config_error_tracks_the_applied_generation() {
+        let clean = health_response(&health_test_state(None)).await;
+        let clean_body: Value =
+            serde_json::from_slice(&clean.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(clean_body.get("config_error").is_none());
+        assert_eq!(clean_body["status"], json!("degraded"));
+        assert_eq!(clean_body["configured_providers"], json!(0));
+        assert_eq!(clean_body["named_clients"], json!(0));
+        assert_eq!(clean_body["recipes"], json!(0));
+
+        let fallback =
+            health_response(&health_test_state(Some("broken live config".to_owned()))).await;
+        let fallback_body: Value =
+            serde_json::from_slice(&fallback.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(fallback_body["config_error"], json!("broken live config"));
     }
 }
