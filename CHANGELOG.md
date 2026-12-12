@@ -6,6 +6,8 @@ the project intends to use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
 ### Dependencies
 
 - Upgrade Ratatui to 0.30.2 and Crossterm to 0.29; use patched LRU 0.18.4
@@ -96,3 +98,6 @@ the project intends to use [Semantic Versioning](https://semver.org/).
   authentication.
 - Local credentials, operator configuration, backups, and plugin evidence are
   excluded from version control and distribution packages.
+
+[Unreleased]: https://github.com/SyntaxGeek/infernaut/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/SyntaxGeek/infernaut/compare/623722b...v0.2.0

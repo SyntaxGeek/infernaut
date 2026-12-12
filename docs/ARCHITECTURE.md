@@ -163,3 +163,15 @@ transiently inspect a request and logs only its content-free classification and 
 evidence. An explicitly configured observer may receive content under its own storage
 policy; this does not place raw content in core metrics. Passive reliability can become
 routing evidence later, but response status alone is not treated as model quality.
+
+## Admin surface and MCP
+
+Administration is HTTP-first: server-key-gated endpoints under
+`/infernaut/v1/*` cover config get/validate/apply/reload/status, probes,
+metrics, events, and a churn-guarded restart request. Atomic config swap
+(`ArcSwap<AppliedConfig>` with per-request generation pinning), validation
+shared verbatim between boot, reload, and apply, and the last-known-good
+snapshot make every admin mutation safe against partial application.
+`infernaut-mcp` is a thin stdio Model Context Protocol adapter over those
+same endpoints — it holds no session state, and its tool visibility follows
+the bearer key profile. See [MCP admin server](MCP.md).

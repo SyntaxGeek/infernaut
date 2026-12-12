@@ -1,6 +1,6 @@
 [package]
 name = "infernaut"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 default-run = "infernaut"
 description = "A privacy-aware local gateway for local and cloud LLM providers"

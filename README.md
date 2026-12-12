@@ -219,6 +219,9 @@ a reason, without cold changes, and inside the restart throttle window.
 touching disk; `routing_explain` returns the live routing decision for a route
 and prompt — the RCA tool for a misrouted request.
 
+Full tool reference, key profiles, and the container invocation:
+[MCP admin server](docs/MCP.md).
+
 ### Cloud and subscription providers
 
 Provider credentials are named by environment variable rather than stored in
