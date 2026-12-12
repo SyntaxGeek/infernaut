@@ -586,6 +586,15 @@ headers.
 | `GET /infernaut/v1/probes/{job_id}` | Read probe status and results |
 | `DELETE /infernaut/v1/probes/{job_id}` | Cancel a queued or running probe |
 | `GET /infernaut/v1/models/{provider/model}/capabilities` | Read cached probe evidence for a model |
+| `GET /infernaut/v1/config` | Raw live configuration file as TOML text |
+| `PUT /infernaut/v1/config` | Apply a complete config document: boot-check validation before any write, timestamped backup sibling, atomic replace, live reload, `needs_restart` report |
+| `POST /infernaut/v1/config/validate` | Dry-run the boot checks on a config document with a summary; zero disk side effects |
+| `POST /infernaut/v1/config/reload` | Reload the live file with the boot checks; a rejected file keeps the previous generation serving |
+| `GET /infernaut/v1/config/status` | Applied generation, sha256, source, `boot_id`, uptime, last cold-field report |
+| `POST /infernaut/v1/routing/explain` | Live routing decision — selected model, candidates, classification — for any route and prompt |
+| `GET /infernaut/v1/probes` | Snapshot of the 50 most recent probe jobs |
+| `POST /infernaut/v1/restart` | Self-restart request: reason required, refused when no cold field changed and inside the uptime throttle |
+| `GET /infernaut/v1/events` | SSE stream of content-free telemetry events |
 
 Proxied responses include:
 
@@ -598,6 +607,11 @@ x-infernaut-realm
 x-infernaut-time-to-headers-ms
 x-infernaut-privacy-policy
 ```
+
+`GET /health` is public. All `/infernaut/v1/*` admin endpoints require the
+server key (named client keys are refused with `client_key_scope_denied`);
+`/v1/*` inference endpoints accept either. Agents should prefer these
+operations through the MCP tools (`docs/MCP.md`) rather than raw HTTP.
 
 ## Optional traffic inspection
 
@@ -638,6 +652,7 @@ and the [inspection, storage, and circuit-breaker plan](docs/INSPECTION_AND_PLUG
 | [Route recipes](docs/ROUTE_RECIPES.md) | Claude Code and Hermes dispatch plans |
 | [Anthropic compatibility](docs/ANTHROPIC_COMPATIBILITY.md) | Messages endpoint, Claude Code setup and limits |
 | [Live route observer](docs/LIVE_OBSERVER.md) | Mission Control keys, scopes, symbols |
+| [MCP admin server](docs/MCP.md) | Agent tools, key profiles, config transaction, restart guards |
 | [Exact model aliases](docs/MODEL_ALIASES.md) | Durable `alias/` pointers |
 | [Model pools](docs/POOLS.md) | `pool/` members, balancing strategies, conversation affinity |
 | [Hermes STT and TTS](docs/HERMES_AUDIO.md) | Audio lanes through the gateway |
@@ -645,6 +660,7 @@ and the [inspection, storage, and circuit-breaker plan](docs/INSPECTION_AND_PLUG
 | [Plugins](docs/PLUGINS.md) | Observer plugin protocol, the sniffer, and the sentinel |
 | [Inspection and plugins](docs/INSPECTION_AND_PLUGINS.md) | Preserved inspection and circuit-breaker plan |
 | [Architecture](docs/ARCHITECTURE.md) | Internal structure |
+| [Releasing](docs/RELEASING.md) | Release checklist and validation suite |
 
 ## Current boundary and roadmap
 

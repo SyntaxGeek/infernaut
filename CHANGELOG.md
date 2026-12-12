@@ -6,7 +6,15 @@ the project intends to use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- README: complete the API surface table with the admin endpoints (config
+  get/put/validate/reload/status, routing explain, probes list, restart,
+  events) plus an auth note; add Documentation index rows for the MCP admin
+  server and the release checklist.
+
 ## [0.2.0] - 2026-12-12
+
 
 ### Dependencies
 
