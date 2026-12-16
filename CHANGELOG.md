@@ -6,19 +6,22 @@ the project intends to use [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- Pool-targeting aliases: exact model aliases can target configured pools in
+  catalog resolution and the configurator picker. Alias context contracts are
+  enforced during pool member selection, pool target capabilities are published,
+  and recipe slot pickers list configured pools. Pool in-flight slots are
+  reserved atomically.
+
 ### Changed
 
 - README: complete the API surface table with the admin endpoints (config
   get/put/validate/reload/status, routing explain, probes list, restart,
   events) plus an auth note; add Documentation index rows for the MCP admin
   server and the release checklist.
-
-### Fixed
-
-- Exact model aliases can target pools in the configurator picker and catalog
-  resolution, enforce alias context contracts during pool member selection, and
-  publish pool target capabilities. Recipe slot pickers also list configured
-  pools.
 
 ## [0.2.0] - 2026-12-12
 
@@ -114,5 +117,6 @@ the project intends to use [Semantic Versioning](https://semver.org/).
 - Local credentials, operator configuration, backups, and plugin evidence are
   excluded from version control and distribution packages.
 
-[Unreleased]: https://github.com/SyntaxGeek/infernaut/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/SyntaxGeek/infernaut/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/SyntaxGeek/infernaut/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/SyntaxGeek/infernaut/compare/623722b...v0.2.0
