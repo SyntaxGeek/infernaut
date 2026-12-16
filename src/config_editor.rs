@@ -1307,7 +1307,7 @@ impl ConfigEditor {
             .get_mut(slot_index)
             .context("no recipe slot is selected")?;
         if targets.is_empty() {
-            anyhow::bail!("no model or route targets are available");
+            anyhow::bail!("no model, route, or pool targets are available");
         }
         let current = targets
             .iter()

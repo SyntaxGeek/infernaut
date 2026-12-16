@@ -317,6 +317,35 @@ curl --silent --fail --dump-header "$alias_pool_headers" \
 tr -d '\r' < "$alias_pool_headers" | grep -q '^x-infernaut-pool: pool/chat$'
 tr -d '\r' < "$alias_pool_headers" | grep -q "^x-infernaut-provider: $pool_provider_one$"
 
+tiered_headers=$(mktemp)
+curl --silent --fail --dump-header "$tiered_headers" \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"alias/tiered","messages":[{"role":"user","content":"pool contract probe"}]}' >/dev/null
+tr -d '\r' < "$tiered_headers" | grep -q '^x-infernaut-pool: pool/tiered$'
+tr -d '\r' < "$tiered_headers" | grep -q '^x-infernaut-resolved-model: mock/org/beta$'
+
+oversized_code=$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"alias/oversized","messages":[{"role":"user","content":"pool contract probe"}]}')
+[[ "$oversized_code" == "503" ]]
+oversized_body=$(curl --silent \
+  http://127.0.0.1:14040/v1/chat/completions \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"alias/oversized","messages":[{"role":"user","content":"pool contract probe"}]}')
+[[ "$oversized_body" == *pool_no_eligible_member* ]]
+
+alias_pool_plan=$(curl --silent --fail \
+  http://127.0.0.1:14040/infernaut/v1/probes/plan \
+  -H 'Authorization: Bearer e2e-secret' \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"alias/chat"}')
+[[ "$(jq -r '.resolved_model' <<<"$alias_pool_plan")" == "mock/alpha" ]]
+
 spin_headers_one=$(mktemp)
 spin_headers_two=$(mktemp)
 curl --silent --fail --dump-header "$spin_headers_one" \

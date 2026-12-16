@@ -40,9 +40,9 @@ The first built-in template targets Claude Code:
 | Classifier | `recipe:<id>:classifier` | Internal target for recognized auto-mode safety classification |
 | Compression | `recipe:<id>:compression` | Internal target for recognized Claude compaction requests |
 
-Each slot can target one canonical `provider/model` ID or an existing
-`route/...` ID. A recipe therefore composes with adaptive routing instead of
-duplicating it.
+Each slot can target one canonical `provider/model` ID, an existing `route/...`
+ID, or an existing `pool/...` ID. A recipe therefore composes with adaptive
+routing and model pools instead of duplicating them.
 
 ## Guided setup
 
@@ -57,7 +57,7 @@ cargo run --release -- configure infernaut.toml
 2. Use `j`/`k` to select a recipe. Press `e` to edit its durable ID and display
    title; renaming the ID updates every bound client reference in the staged
    configuration. Use `n`/`p` to select a slot. Press `Enter`
-   to open the searchable model/route picker; type to filter, use up/down, and
+   to open the searchable model/route/pool picker; type to filter, use up/down, and
    press `Enter` again to assign the target. `[`/`]` remain quick-cycle keys.
    Use `l`, `c`, `b`, or `i` for
    local, cloud, both, or inherited realm policy; `o` cycles a slot's output

@@ -13,6 +13,13 @@ the project intends to use [Semantic Versioning](https://semver.org/).
   events) plus an auth note; add Documentation index rows for the MCP admin
   server and the release checklist.
 
+### Fixed
+
+- Exact model aliases can target pools in the configurator picker and catalog
+  resolution, enforce alias context contracts during pool member selection, and
+  publish pool target capabilities. Recipe slot pickers also list configured
+  pools.
+
 ## [0.2.0] - 2026-12-12
 
 

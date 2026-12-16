@@ -133,8 +133,8 @@ infrastructure changes:
 
 - `a`: add an alias with an editable ID and display title
 - `e`: edit the selected alias
-- `Enter` or `Space`: choose one physical model, non-audio route, or selectable
-  recipe slot target
+- `Enter` or `Space`: choose one physical model, non-audio route, pool, or
+  selectable recipe slot target
 - `[` / `]`: cycle inherited, 32K, 64K, 128K, 200K, 256K, and 1M context
 - `d`: enable or disable the selected alias
 - `x`: remove it

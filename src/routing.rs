@@ -1811,7 +1811,7 @@ impl PoolBalancer {
         affinity_key: Option<&str>,
         local_only: bool,
     ) -> Option<PoolSelectionOutcome> {
-        let counts = self.inflight.lock().expect("pool in-flight lock poisoned");
+        let mut counts = self.inflight.lock().expect("pool in-flight lock poisoned");
         let mut eligible: Vec<(usize, &DiscoveredModel, usize)> = pool
             .members
             .iter()
@@ -1840,7 +1840,6 @@ impl PoolBalancer {
             .copied()
             .filter(|(_, _, inflight)| pool.max_inflight.is_none_or(|max| *inflight < max))
             .collect();
-        drop(counts);
         if eligible.is_empty() {
             return None;
         }
@@ -1862,7 +1861,7 @@ impl PoolBalancer {
                 let selected = (*model).clone();
                 pins.get_mut(key).expect("pin still present").seen_at = Instant::now();
                 drop(pins);
-                let inflight_guard = self.begin_inflight(&selected.id);
+                let inflight_guard = self.reserve_inflight(&mut counts, &selected.id);
                 return Some(PoolSelectionOutcome {
                     selected,
                     reason: "affinity_pin",
@@ -1911,7 +1910,7 @@ impl PoolBalancer {
                     },
                 );
             }
-            let inflight_guard = self.begin_inflight(&model.id);
+            let inflight_guard = self.reserve_inflight(&mut counts, &model.id);
             return Some(PoolSelectionOutcome {
                 selected: model,
                 reason,
@@ -1921,8 +1920,11 @@ impl PoolBalancer {
         None
     }
 
-    fn begin_inflight(&self, model: &str) -> PoolInflightGuard {
-        let mut counts = self.inflight.lock().expect("pool in-flight lock poisoned");
+    fn reserve_inflight(
+        &self,
+        counts: &mut HashMap<String, usize>,
+        model: &str,
+    ) -> PoolInflightGuard {
         *counts.entry(model.to_owned()).or_default() += 1;
         PoolInflightGuard {
             inflight: self.inflight.clone(),
@@ -2092,6 +2094,40 @@ mod tests {
             .select(&catalog, &pool, None, false)
             .expect("saturated members still serve rather than deny");
         assert!(!third.selected.id.is_empty());
+    }
+
+    #[test]
+    fn concurrent_selections_respect_max_inflight() {
+        let catalog = two_member_catalog();
+        let mut pool = pool_config("chat", &["lab/a", "lab/b"]);
+        pool.selection = crate::config::PoolSelection::LeastLoaded;
+        pool.max_inflight = Some(1);
+        for _ in 0..64 {
+            let balancer = PoolBalancer::new();
+            let barrier = std::sync::Barrier::new(2);
+            let ids = std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    barrier.wait();
+                    let outcome = balancer
+                        .select(&catalog, &pool, None, false)
+                        .expect("eligible members");
+                    let id = outcome.selected.id.clone();
+                    barrier.wait();
+                    id
+                });
+                let second = scope.spawn(|| {
+                    barrier.wait();
+                    let outcome = balancer
+                        .select(&catalog, &pool, None, false)
+                        .expect("eligible members");
+                    let id = outcome.selected.id.clone();
+                    barrier.wait();
+                    id
+                });
+                [first.join().unwrap(), second.join().unwrap()]
+            });
+            assert_ne!(ids[0], ids[1]);
+        }
     }
 
     #[test]

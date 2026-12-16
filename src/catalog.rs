@@ -713,6 +713,11 @@ impl Catalog {
                 .route(route_id)
                 .map(|_| anthropic_route_capabilities(reasoning_effort))
                 .unwrap_or_else(|| json!({}))
+        } else if let Some(pool_id) = effective_target.strip_prefix("pool/") {
+            config
+                .pool(pool_id)
+                .map(|_| anthropic_route_capabilities(reasoning_effort))
+                .unwrap_or_else(|| json!({}))
         } else {
             self.models
                 .iter()
@@ -822,6 +827,18 @@ impl Catalog {
                         .map(|route| {
                             (
                                 self.route_context_length(config, route),
+                                None,
+                                anthropic_route_capabilities(slot.reasoning_effort),
+                            )
+                        })
+                        .unwrap_or((None, None, json!({})))
+                } else if let Some(pool_id) = slot.target.strip_prefix("pool/") {
+                    config
+                        .pool(pool_id)
+                        .map(|pool| {
+                            (
+                                pool.context_length
+                                    .or_else(|| self.pool_minimum_member_context(pool)),
                                 None,
                                 anthropic_route_capabilities(slot.reasoning_effort),
                             )
@@ -954,9 +971,11 @@ impl Catalog {
                 }
             })
         } else if let Some(pool_id) = target.strip_prefix("pool/") {
-            config
-                .pool(pool_id)
-                .is_some_and(|pool| !self.pool_available_members(pool).is_empty())
+            config.pool(pool_id).is_some_and(|pool| {
+                self.models.iter().any(|model| {
+                    pool.members.contains(&model.id) && pool_model_eligible(config, pool, model)
+                })
+            })
         } else {
             self.models.iter().any(|model| model.id == target)
         }
@@ -1281,6 +1300,34 @@ impl Catalog {
                 });
         }
 
+        if let Some(pool_id) = alias.target.strip_prefix("pool/") {
+            let pool = config
+                .pool(pool_id)
+                .ok_or_else(|| ResolveError::AliasUnavailable {
+                    alias: alias.id.clone(),
+                    target: alias.target.clone(),
+                })?;
+            let mut effective = pool.clone();
+            if let Some(contract) = alias.context_length {
+                effective.context_length = Some(
+                    effective
+                        .context_length
+                        .map_or(contract, |pool_contract| pool_contract.max(contract)),
+                );
+            }
+            let selected = effective.members.iter().find_map(|member| {
+                self.models.iter().find(|model| {
+                    model.id == *member && pool_model_eligible(config, &effective, model)
+                })
+            });
+            return selected
+                .map(|model| ResolvedModel::from_discovered(requested, model))
+                .ok_or_else(|| ResolveError::AliasUnavailable {
+                    alias: alias.id.clone(),
+                    target: alias.target.clone(),
+                });
+        }
+
         let model = self
             .models
             .iter()
@@ -1324,6 +1371,13 @@ fn model_meets_context_contract(model: &DiscoveredModel, context_length: Option<
             .context_length()
             .is_some_and(|context_length| context_length >= contract)
     })
+}
+
+fn pool_model_eligible(config: &Config, pool: &PoolConfig, model: &DiscoveredModel) -> bool {
+    !model.is_audio_service()
+        && config.provider(&model.provider).is_some()
+        && (pool.allowed_realms.is_empty() || pool.allowed_realms.contains(&model.realm))
+        && model_meets_context_contract(model, pool.context_length)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2553,6 +2607,52 @@ mod tests {
     }
 
     #[test]
+    fn alias_can_target_a_pool_with_member_contract_and_metadata() {
+        let (mut config, mut catalog) = fixture();
+        catalog.models[0].provider_metadata = json!({ "max_context_length": 131_072 });
+        catalog.models[1].provider_metadata = json!({ "max_context_length": 65_536 });
+        config.pools.push(crate::config::PoolConfig {
+            id: "chat".into(),
+            title: String::new(),
+            members: vec!["cloud/model".into(), "local/model".into()],
+            allowed_realms: vec!["local".into()],
+            selection: Default::default(),
+            session_ttl_seconds: 3600,
+            max_inflight: None,
+            context_length: None,
+            disabled: false,
+        });
+        config.aliases.push(ModelAliasConfig {
+            id: "chat".into(),
+            title: String::new(),
+            target: "pool/chat".into(),
+            context_length: None,
+            disabled: false,
+        });
+
+        let published = catalog
+            .openai_model_list(&config)
+            .data
+            .into_iter()
+            .find(|model| model.id == "alias/chat")
+            .expect("pool alias is published");
+        assert_eq!(published.max_input_tokens, Some(65_536));
+        assert_eq!(published.capabilities["batch"]["supported"], false);
+        assert_eq!(
+            catalog.resolve(&config, "alias/chat").unwrap().qualified_id,
+            "local/model"
+        );
+        assert!(catalog.target_available(&config, "pool/chat"));
+
+        config.aliases[0].context_length = Some(131_072);
+        assert!(matches!(
+            catalog.resolve(&config, "alias/chat"),
+            Err(ResolveError::AliasUnavailable { .. })
+        ));
+        assert!(!catalog.alias_target_available(&config, &config.aliases[0]));
+    }
+
+    #[test]
     fn recipe_aliases_are_published_only_with_the_authorized_recipe_catalog() {
         let (mut config, catalog) = fixture();
         config.recipes.push(RecipeConfig {
@@ -2764,6 +2864,49 @@ mod tests {
         let standard = catalog.recipe_model_list(&config, &config.recipes[0]);
         assert_eq!(standard.data[0].id, "recipe:claude-lab:primary");
         assert_eq!(standard.data[0].metadata["claude_extended_context"], false);
+    }
+
+    #[test]
+    fn recipe_slot_targeting_pool_publishes_pool_context_and_capabilities() {
+        let (mut config, mut catalog) = fixture();
+        config.server.model_id_format = crate::config::ModelIdFormat::ColonQualified;
+        catalog.models[1].provider_metadata =
+            json!({ "max_context_length": CLAUDE_CODE_1M_CONTEXT_MIN_TOKENS });
+        config.pools.push(crate::config::PoolConfig {
+            id: "chat".into(),
+            title: String::new(),
+            members: vec!["local/model".into()],
+            allowed_realms: vec!["local".into()],
+            selection: Default::default(),
+            session_ttl_seconds: 3600,
+            max_inflight: None,
+            context_length: None,
+            disabled: false,
+        });
+        config.recipes.push(RecipeConfig {
+            id: "claude-pool".into(),
+            title: String::new(),
+            kind: RecipeKind::ClaudeCode,
+            protocol: crate::config::RecipeProtocol::Anthropic,
+            allowed_realms: vec!["local".into()],
+            slots: vec![RecipeSlotConfig {
+                id: "primary".into(),
+                title: "Primary".into(),
+                target: "pool/chat".into(),
+                trigger: crate::config::RecipeSlotTrigger::Model,
+                max_output_tokens: None,
+                reasoning_effort: RecipeReasoningEffort::Inherit,
+            }],
+            disabled: false,
+        });
+
+        let list = catalog.recipe_model_list(&config, &config.recipes[0]);
+        assert_eq!(list.data[0].id, "recipe:claude-pool:primary[1m]");
+        assert_eq!(
+            list.data[0].max_input_tokens,
+            Some(CLAUDE_CODE_1M_CONTEXT_MIN_TOKENS)
+        );
+        assert_eq!(list.data[0].capabilities["batch"]["supported"], false);
     }
 
     #[test]

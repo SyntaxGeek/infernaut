@@ -2458,6 +2458,17 @@ async fn proxy_inference_request(
     };
     let (dispatch_model, pool_id, pool_guard) = match pool_target {
         Some(pool) => {
+            let mut effective_pool = pool.clone();
+            if let Some(alias) = requested_alias
+                && let Some(contract) = alias.context_length
+            {
+                effective_pool.context_length = Some(
+                    effective_pool
+                        .context_length
+                        .map_or(contract, |pool_contract| pool_contract.max(contract)),
+                );
+            }
+            let pool = &effective_pool;
             let catalog = state.catalog.read().await;
             let affinity_key =
                 (pool.selection == crate::config::PoolSelection::Affinity).then(|| {

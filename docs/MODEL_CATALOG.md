@@ -29,11 +29,13 @@ Infernaut accepts both the published ID and its canonical slash ID for inference
 - `provider_then_model` sorts by visible provider alias/ID, then stable provider model ID.
 - `model_then_provider` sorts by stable provider model ID, then visible provider alias/ID.
 
-Routes participate under the `route` namespace, and exact pointers participate under the `alias` namespace. Catalog ordering does not change routing priority.
+Routes participate under the `route` namespace, pools under the `pool`
+namespace, recipes under the `recipe` namespace, and exact pointers under the
+`alias` namespace. Catalog ordering does not change routing priority.
 
 ## Provider aliases
 
-Each provider may define a short, unique provider `alias`. It replaces only that provider's namespace in published model IDs; configuration lookup, routing, privacy checks, metrics, and upstream requests continue using `id`. For example, with `model_id_format = "colon_qualified"`, `id = "chatgpt-codex"` and `alias = "cgpt"`, the picker publishes `cgpt:gpt-5.5` while still accepting `chatgpt-codex/gpt-5.5`. Provider aliases may contain letters, numbers, `-`, or `_`; `route`, `recipe`, and `alias` are reserved namespaces, and provider aliases may not collide with another provider ID or alias. Exact model pointers use the separate top-level `[[aliases]]` feature documented in [Exact model aliases](MODEL_ALIASES.md).
+Each provider may define a short, unique provider `alias`. It replaces only that provider's namespace in published model IDs; configuration lookup, routing, privacy checks, metrics, and upstream requests continue using `id`. For example, with `model_id_format = "colon_qualified"`, `id = "chatgpt-codex"` and `alias = "cgpt"`, the picker publishes `cgpt:gpt-5.5` while still accepting `chatgpt-codex/gpt-5.5`. Provider aliases may contain letters, numbers, `-`, or `_`; `route`, `recipe`, `alias`, and `pool` are reserved namespaces, and provider aliases may not collide with another provider ID or alias. Exact model pointers use the separate top-level `[[aliases]]` feature documented in [Exact model aliases](MODEL_ALIASES.md).
 
 ## Stable physical model IDs
 

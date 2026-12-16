@@ -253,6 +253,14 @@ impl App {
                 .iter()
                 .map(|route| route.qualified_id()),
         );
+        targets.extend(
+            self.editor
+                .config
+                .pools
+                .iter()
+                .filter(|pool| !pool.disabled)
+                .map(|pool| pool.qualified_id()),
+        );
         targets.sort();
         targets.dedup();
         targets
@@ -315,6 +323,14 @@ impl App {
                         .selectable_slots()
                         .map(|slot| recipe.qualified_slot_id(slot))
                 }),
+        );
+        targets.extend(
+            self.editor
+                .config
+                .pools
+                .iter()
+                .filter(|pool| !pool.disabled)
+                .map(|pool| pool.qualified_id()),
         );
         targets.sort();
         targets.dedup();
@@ -592,7 +608,8 @@ impl App {
             return;
         };
         if targets.is_empty() {
-            self.status = "No physical model or route targets are available.".to_owned();
+            self.status =
+                "No physical model, route, recipe, or pool targets are available.".to_owned();
             return;
         }
         let selected = targets
@@ -763,7 +780,7 @@ impl App {
             query: String::new(),
             selected,
         });
-        self.status = "Choose a target model or route; type to filter.".to_owned();
+        self.status = "Choose a target model, route, or pool; type to filter.".to_owned();
     }
 
     fn start_provider_form(&mut self, existing: bool) {
@@ -3112,7 +3129,7 @@ fn draw_recipes(frame: &mut Frame, app: &App, area: Rect) {
                 "Slot",
                 "Purpose",
                 "Trigger",
-                "Target model or route",
+                "Target model, route, or pool",
                 "Output max",
                 "Reasoning",
             ])
@@ -3224,7 +3241,7 @@ fn draw_aliases(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(table, sections[0], &mut state);
     frame.render_widget(
         Paragraph::new(
-            "Aliases publish as alias:<id>. They are stable, deterministic pointers to a physical model, route, or authorized recipe primary: no additional classification, ranking, or fallback is performed. A missing, policy-denied, or undersized target fails closed. 'inherit' advertises the target's detected context; a fixed contract gates both the target and each request.",
+            "Aliases publish as alias:<id>. They are stable, deterministic pointers to a physical model, route, pool, or authorized recipe primary: no additional classification, ranking, or fallback is performed. A missing, policy-denied, or undersized target fails closed. 'inherit' advertises the target's detected context; a fixed contract gates both the target and each request.",
         )
         .wrap(Wrap { trim: true })
         .block(
@@ -4032,7 +4049,7 @@ fn draw_recipe_target_picker(frame: &mut Frame, picker: &RecipeTargetPicker) {
             "Filter: {}{}",
             picker.query,
             if picker.query.is_empty() {
-                "type a provider or model name"
+                "type a provider, model, route, or pool name"
             } else {
                 ""
             }
@@ -4050,8 +4067,11 @@ fn draw_recipe_target_picker(frame: &mut Frame, picker: &RecipeTargetPicker) {
         .map(|target| Row::new([Cell::from((*target).to_owned())]));
     let table = Table::new(rows, [Constraint::Percentage(100)])
         .header(
-            Row::new([format!("Model or route ({} matches)", filtered.len())])
-                .style(Style::default().add_modifier(Modifier::BOLD)),
+            Row::new([format!(
+                "Model, route, or pool ({} matches)",
+                filtered.len()
+            )])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
         )
         .row_highlight_style(
             Style::default()
@@ -4085,7 +4105,7 @@ fn draw_alias_target_picker(frame: &mut Frame, picker: &AliasTargetPicker) {
             "Filter: {}{}",
             picker.query,
             if picker.query.is_empty() {
-                "type a provider, model, route, or recipe name"
+                "type a provider, model, route, recipe, or pool name"
             } else {
                 ""
             }
@@ -4104,7 +4124,7 @@ fn draw_alias_target_picker(frame: &mut Frame, picker: &AliasTargetPicker) {
     let table = Table::new(rows, [Constraint::Percentage(100)])
         .header(
             Row::new([format!(
-                "Physical model, route, or recipe primary ({} matches)",
+                "Physical model, route, recipe primary, or pool ({} matches)",
                 filtered.len()
             )])
             .style(Style::default().add_modifier(Modifier::BOLD)),
@@ -4662,6 +4682,72 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn alias_and_recipe_target_pickers_include_enabled_pools() {
+        let directory = std::env::temp_dir().join(format!(
+            "infernaut-tui-pool-targets-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("infernaut.toml");
+        std::fs::write(
+            &path,
+            r#"[[providers]]
+id = "lab"
+base_url = "http://127.0.0.1:1/v1"
+[[pools]]
+id = "chat"
+members = ["lab/alpha"]
+[[pools]]
+id = "retired"
+members = ["lab/alpha"]
+disabled = true
+"#,
+        )
+        .unwrap();
+        let app = App {
+            editor: ConfigEditor::load(&path).unwrap(),
+            catalog: Catalog::default(),
+            report: DoctorReport {
+                config: path.display().to_string(),
+                providers: Vec::new(),
+                models: Vec::new(),
+                issues: Vec::new(),
+            },
+            tab: 0,
+            provider_index: 0,
+            client_index: 0,
+            recipe_index: 0,
+            recipe_slot_index: 0,
+            alias_index: 0,
+            pool_index: 0,
+            model_index: 0,
+            ranking_model_index: 0,
+            strength_index: 0,
+            route_index: 0,
+            scenario_index: 0,
+            review_scroll: 0,
+            simulation: None,
+            simulation_service: None,
+            simulation_error: None,
+            status: String::new(),
+            provider_form: None,
+            client_form: None,
+            recipe_form: None,
+            recipe_target_picker: None,
+            alias_form: None,
+            alias_target_picker: None,
+            pool_form: None,
+            pool_member_picker: None,
+            quit_armed: false,
+        };
+        for targets in [app.alias_targets(), app.recipe_targets()] {
+            assert!(targets.contains(&"pool/chat".to_owned()));
+            assert!(!targets.contains(&"pool/retired".to_owned()));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[test]
     fn pool_form_cycles_tiered_fields_and_saves() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);

@@ -250,6 +250,21 @@ id = "ghost"
 title = "Pool with no live members"
 members = ["mock/ghost-model"]
 
+[[pools]]
+id = "tiered"
+title = "Pool with mixed context members"
+members = ["mock/alpha", "mock/org/beta"]
+
 [[aliases]]
 id = "chat"
 target = "pool/chat"
+
+[[aliases]]
+id = "tiered"
+target = "pool/tiered"
+context_length = 64000
+
+[[aliases]]
+id = "oversized"
+target = "pool/tiered"
+context_length = 131072

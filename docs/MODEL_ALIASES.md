@@ -8,7 +8,8 @@ changed centrally in Infernaut.
 Aliases deliberately do less than routes:
 
 - one alias has exactly one target;
-- no prompt classification, scoring, load preference, or fallback is applied;
+- no extra prompt classification, scoring, or fallback is applied; a pool target
+  keeps the pool's own member selection;
 - a missing, disabled, privacy-denied, or undersized target fails closed;
 - the original alias ID and resolved physical model remain visible in logs,
   metrics, response headers, and Mission Control;
@@ -34,11 +35,15 @@ display alias.
 
 - one physical `provider/model` ID; or
 - one existing non-audio `route/...` ID; or
+- one existing `pool/...` ID; or
 - one selectable, model-triggered `recipe/<recipe>/<slot>` ID.
 
 Pointing at a route is useful when the stable harness-facing name should survive
 changes to a route's membership. It does not add a second classifier or fallback
 layer: the selected route retains its own declared strategy and policies.
+Pointing at a pool lets the stable alias name survive member changes. The pool
+keeps its own member selection strategy, realm and context constraints, and
+fail-closed behavior; the alias adds no second fallback layer.
 Aliases cannot point to other aliases, which prevents chains and cycles.
 Internal classifier, delegation, vision, and compression slots cannot be
 selected as alias targets. Point to the recipe's primary/selectable slot and
@@ -51,9 +56,9 @@ for the target recipe. An unauthorized client receives
 
 `context_length` is an optional public contract. When omitted, the alias
 advertises the exact target's detected context. When set, the target must report
-at least that capacity, route candidates below it are excluded, and a request
-whose estimated input plus reserved output exceeds it is rejected before
-provider contact. The setting does not reconfigure the upstream runtime.
+at least that capacity, route candidates and pool members below it are excluded,
+and a request whose estimated input plus reserved output exceeds it is rejected
+before provider contact. The setting does not reconfigure the upstream runtime.
 
 `disabled = true` retains the durable mapping in TOML while removing it from
 the catalog and resolution namespace.
@@ -68,8 +73,8 @@ cargo run --release -- configure infernaut.toml
 
 - `a`: add an alias
 - `e`: edit its ID and display title
-- `Enter` or `Space`: choose its one exact physical, route, or recipe target
-  with a searchable picker
+- `Enter` or `Space`: choose its one exact physical, pool, route, or recipe
+  target with a searchable picker
 - `[` / `]`: cycle the context contract through inherited and fixed tiers
 - `d`: enable or disable it
 - `x`: remove it
@@ -88,5 +93,5 @@ selected merely to make the request succeed.
 
 For workload-based selection use an adaptive `route:...`. For harness-function
 dispatch use a `recipe:...`. Use `alias:...` when the intent is “this stable
-name means that exact model, route, or authorized recipe entry until I
+name means that exact model, route, pool, or authorized recipe entry until I
 deliberately change it.”
